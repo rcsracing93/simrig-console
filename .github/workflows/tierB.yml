@@ -437,8 +437,13 @@ jobs:
           if-no-files-found: error
 
   manifest-and-install:
-    name: 'B-INST: manifest, install, upgrade, uninstall'
+    name: 'B-INST: manifest, install, upgrade, uninstall (${{ matrix.build }})'
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # branch: the app folder of this checkout. public-zip: the zip that the public gets (beta.3).
+        build: [branch, public-zip]
     steps:
       - uses: actions/checkout@v4
 
@@ -460,11 +465,51 @@ jobs:
           # folder, because Windows can empty one part way through a copy. That
           # refusal is a feature, so the test respects it instead of bypassing it.
           $src = Join-Path $env:GITHUB_WORKSPACE 'ci-stage'
-          Copy-Item -Path '${{ steps.where.outputs.app }}' -Destination $src -Recurse
-          Remove-Item -LiteralPath (Join-Path $src 'tests') -Recurse -Force -ErrorAction SilentlyContinue
+          if ('${{ matrix.build }}' -eq 'public-zip') {
+              $app = '${{ steps.where.outputs.app }}'
+              $work = Join-Path $env:GITHUB_WORKSPACE 'public-work'
+              $commit = $env:GITHUB_SHA.Substring(0,7)
+              # public-zip-start
+              # beta.3: what the public gets. $app is the app folder of this checkout, $work an empty folder, $src
+              # the folder that gets the extracted zip. In the private repo the export runs first; the public repo
+              # is already the export. Then the ship list, SHA256SUMS and a zip, as release.yml makes them.
+              $ErrorActionPreference = 'Stop'
+              # Absolute: in the public repo $app is 'app', and a dot-source of 'app\engine\...' names a module.
+              $app = (Resolve-Path -LiteralPath $app).Path
+              if (Test-Path -LiteralPath (Join-Path $app 'tools/Export-Public.ps1')) {
+                  $export = Join-Path $work 'public-export'
+                  pwsh -NoProfile -File (Join-Path $app 'tools/Export-Public.ps1') -SourcePath $app -Destination $export
+                  if ($LASTEXITCODE -ne 0) { throw "the export exited $LASTEXITCODE" }
+                  $app = Join-Path $export 'app'
+              }
+              . (Join-Path $app 'engine/Engine.Install.ps1')
+              $ship = Get-SimRigShipItem
+              $stage = Join-Path $work 'public-stage'
+              [void](New-Item -ItemType Directory -Path $stage -Force)
+              foreach ($name in @($ship.File)) {
+                  if (@('SHA256SUMS', 'VERSIONS.md') -contains $name) { continue }
+                  Copy-Item -LiteralPath (Join-Path $app $name) -Destination (Join-Path $stage $name)
+              }
+              foreach ($dir in @($ship.Directory)) { Copy-Item -LiteralPath (Join-Path $app $dir) -Destination (Join-Path $stage $dir) -Recurse }
+              pwsh -NoProfile -File (Join-Path $app 'tools/New-SimRigManifest.ps1') -SourcePath $stage -Version '4.2.0-ci' -Commit $commit
+              if ($LASTEXITCODE -ne 0) { throw "manifest not written (exit $LASTEXITCODE)" }
+              $zip = Join-Path $work 'SimRigConsole-ci.zip'
+              Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+              Expand-Archive -LiteralPath $zip -DestinationPath $src
+              if (Test-Path -LiteralPath (Join-Path $src 'engine/Engine.Export.ps1')) { throw 'the public zip has the export gate file' }
+              $extra = @(Get-ChildItem -LiteralPath (Join-Path $src 'profiles') -File | Where-Object { $_.Name -ne 'default.psd1' })
+              if ($extra.Count -gt 0) { throw ('the public zip has a profile that is not public: {0}' -f ($extra.Name -join ', ')) }
+              # public-zip-end
+          }
+          else {
+              Copy-Item -Path '${{ steps.where.outputs.app }}' -Destination $src -Recurse
+              Remove-Item -LiteralPath (Join-Path $src 'tests') -Recurse -Force -ErrorAction SilentlyContinue
+          }
           "src=$src" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Write SHA256SUMS and VERSIONS.md
+        # Not on public-zip: the zip has its own, and a second one would hide a fault of it.
+        if: matrix.build == 'branch'
         run: |
           pwsh -NoProfile -File '${{ steps.where.outputs.app }}/tools/New-SimRigManifest.ps1' `
               -SourcePath '${{ steps.stage.outputs.src }}' `
@@ -761,8 +806,13 @@ jobs:
   # fixed C:\SimRacer of RESTORE-NOW.cmd. The runner is an administrator, so the Windows
   # prompt of -Verb RunAs is not shown here: the prompt for a standard user is not proved.
   restore-now:
-    name: 'B-P13: RESTORE-NOW.cmd from an extracted copy, with no console'
+    name: 'B-P13: RESTORE-NOW.cmd from an extracted copy, with no console (${{ matrix.build }})'
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # branch: the app folder of this checkout. public-zip: the zip that the public gets (beta.3).
+        build: [branch, public-zip]
     steps:
       - uses: actions/checkout@v4
 
@@ -779,11 +829,49 @@ jobs:
         run: |
           # Not under RUNNER_TEMP: a tester extracts the zip to a real folder.
           $src = Join-Path $env:GITHUB_WORKSPACE 'restore-now-stage'
-          Copy-Item -Path '${{ steps.where.outputs.app }}' -Destination $src -Recurse
-          Remove-Item -LiteralPath (Join-Path $src 'tests') -Recurse -Force -ErrorAction SilentlyContinue
-          pwsh -NoProfile -File '${{ steps.where.outputs.app }}/tools/New-SimRigManifest.ps1' `
-              -SourcePath $src -Version '4.2.0-ci' -Commit $env:GITHUB_SHA.Substring(0,7)
-          if ($LASTEXITCODE -ne 0) { throw "manifest not written (exit $LASTEXITCODE)" }
+          if ('${{ matrix.build }}' -eq 'public-zip') {
+              $app = '${{ steps.where.outputs.app }}'
+              $work = Join-Path $env:GITHUB_WORKSPACE 'public-work'
+              $commit = $env:GITHUB_SHA.Substring(0,7)
+              # public-zip-start
+              # beta.3: what the public gets. $app is the app folder of this checkout, $work an empty folder, $src
+              # the folder that gets the extracted zip. In the private repo the export runs first; the public repo
+              # is already the export. Then the ship list, SHA256SUMS and a zip, as release.yml makes them.
+              $ErrorActionPreference = 'Stop'
+              # Absolute: in the public repo $app is 'app', and a dot-source of 'app\engine\...' names a module.
+              $app = (Resolve-Path -LiteralPath $app).Path
+              if (Test-Path -LiteralPath (Join-Path $app 'tools/Export-Public.ps1')) {
+                  $export = Join-Path $work 'public-export'
+                  pwsh -NoProfile -File (Join-Path $app 'tools/Export-Public.ps1') -SourcePath $app -Destination $export
+                  if ($LASTEXITCODE -ne 0) { throw "the export exited $LASTEXITCODE" }
+                  $app = Join-Path $export 'app'
+              }
+              . (Join-Path $app 'engine/Engine.Install.ps1')
+              $ship = Get-SimRigShipItem
+              $stage = Join-Path $work 'public-stage'
+              [void](New-Item -ItemType Directory -Path $stage -Force)
+              foreach ($name in @($ship.File)) {
+                  if (@('SHA256SUMS', 'VERSIONS.md') -contains $name) { continue }
+                  Copy-Item -LiteralPath (Join-Path $app $name) -Destination (Join-Path $stage $name)
+              }
+              foreach ($dir in @($ship.Directory)) { Copy-Item -LiteralPath (Join-Path $app $dir) -Destination (Join-Path $stage $dir) -Recurse }
+              pwsh -NoProfile -File (Join-Path $app 'tools/New-SimRigManifest.ps1') -SourcePath $stage -Version '4.2.0-ci' -Commit $commit
+              if ($LASTEXITCODE -ne 0) { throw "manifest not written (exit $LASTEXITCODE)" }
+              $zip = Join-Path $work 'SimRigConsole-ci.zip'
+              Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+              Expand-Archive -LiteralPath $zip -DestinationPath $src
+              if (Test-Path -LiteralPath (Join-Path $src 'engine/Engine.Export.ps1')) { throw 'the public zip has the export gate file' }
+              $extra = @(Get-ChildItem -LiteralPath (Join-Path $src 'profiles') -File | Where-Object { $_.Name -ne 'default.psd1' })
+              if ($extra.Count -gt 0) { throw ('the public zip has a profile that is not public: {0}' -f ($extra.Name -join ', ')) }
+              # public-zip-end
+          }
+          else {
+              Copy-Item -Path '${{ steps.where.outputs.app }}' -Destination $src -Recurse
+              Remove-Item -LiteralPath (Join-Path $src 'tests') -Recurse -Force -ErrorAction SilentlyContinue
+              pwsh -NoProfile -File '${{ steps.where.outputs.app }}/tools/New-SimRigManifest.ps1' `
+                  -SourcePath $src -Version '4.2.0-ci' -Commit $env:GITHUB_SHA.Substring(0,7)
+              if ($LASTEXITCODE -ne 0) { throw "manifest not written (exit $LASTEXITCODE)" }
+          }
           "src=$src" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: 'P13: with no Quiet first, then a Quiet, RESTORE-NOW.cmd puts each item back'
@@ -856,6 +944,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: restore-now
+          name: restore-now-${{ matrix.build }}
           path: restore-now-out/
           if-no-files-found: error

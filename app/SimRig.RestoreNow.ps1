@@ -160,6 +160,9 @@ function Get-RestoreNowLoadedName {
         folder, or with a file of it gone with its SHA256SUMS line, is refused, not loaded). A copy from before a
         file is refused, not loaded. A new file that this script loads from the copy goes here; a test compares
         this list with the load lines of Invoke-RestoreNow and with the engine folder.
+        Never here: a file that the public export leaves out (the export gate in the engine folder). No public
+        copy has it, so the check refused every public copy (beta.3). When the file is there, the folder loop
+        of Get-RestoreNowCopyCheck still checks it.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -169,7 +172,7 @@ function Get-RestoreNowLoadedName {
             'quiet-list.psd1', 'known-good.psd1', 'my-apps.psd1')
         Folder   = @('engine', 'discover', 'rules', 'profiles')
         Required = @('SimRig.Actions.ps1', 'SimRig.Engine.ps1', 'SimRig.Probe.ps1', 'SimRig.ChildLog.ps1',
-            'engine/Engine.Anon.ps1', 'engine/Engine.Export.ps1', 'engine/Engine.GpuSteering.ps1', 'engine/Engine.HardFault.ps1',
+            'engine/Engine.Anon.ps1', 'engine/Engine.GpuSteering.ps1', 'engine/Engine.HardFault.ps1',
             'engine/Engine.Install.ps1', 'engine/Engine.Layout.ps1', 'engine/Engine.MachineProfile.ps1', 'engine/Engine.MyApps.ps1',
             'engine/Engine.Peripheral.ps1', 'engine/Engine.Publish.ps1', 'engine/Engine.Score.ps1', 'engine/Engine.SessionEnd.ps1',
             'engine/Engine.Settings.ps1', 'engine/Engine.Software.ps1', 'engine/Engine.Topology.ps1', 'engine/Engine.Update.ps1')

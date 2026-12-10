@@ -30,7 +30,7 @@ On a first run the app will almost certainly say that there are things to look a
 
 These two pictures come from a test run of the app on a Windows virtual machine, not from a racing PC. On your PC the numbers and the rows will differ.
 
-*These pictures are from beta.1. The main screen is new in beta.2.*
+*These pictures are from beta.1. The main screen is new in beta.3.*
 
 ![SimRig Console after a dry run: 79 changes planned, machine state unchanged](https://raw.githubusercontent.com/rcsracing93/simrig-console/main/docs/screenshots/simrig-dry-run.png)
 
@@ -38,7 +38,7 @@ A dry run. The app lists the changes that Quiet would make, and reports that the
 
 ![SimRig Console showing NOT READY with a list of failed checks](https://raw.githubusercontent.com/rcsracing93/simrig-console/main/docs/screenshots/simrig-not-ready.png)
 
-NOT READY. On a first run the app will almost certainly say this. The list starts with the checks that failed.
+The beta.1 screen. A first run of beta.3 says that there are things to look at, and that you can still race.
 
 ## What it does
 
