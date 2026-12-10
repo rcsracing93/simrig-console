@@ -1,12 +1,12 @@
 # SimRig Console v4
 
-A Windows app that reads your PC, shows what it found, and offers changes that it can put back, with one exception (see What it never does).
+A Windows app that reads your PC, shows what it found, and offers changes that it can put back.
 
 It was built around one rig and one problem: stutter in iRacing that no single setting explained. Most of what it checks was measured on that rig. It does not claim to fix stutter, and nothing in it will tell you it has.
 
 ## What it promises
 
-It shows each item of the list that it changed, and it puts it back. One change stays: Quiet turns on the Windows Task Scheduler event log, so that race watch can read it, and leaves it on. It does not promise a better frame rate or a smoother race.
+It shows each item of the list that it changed, and it puts it back. Quiet also turns on the Windows Task Scheduler event log, so that race watch can read it, and Restore puts the log back as it was. It does not promise a better frame rate or a smoother race.
 
 ## Install
 
@@ -20,7 +20,7 @@ It needs PowerShell 7.5 or newer and the .NET 9 Desktop Runtime. If either is mi
 
 To remove it: `Setup.cmd /uninstall`. That takes the program folder, the shortcuts and the sign-in task. Your sessions and settings stay where they are. The profiles are in the program folder, so they go with it.
 
-In this beta the About screen, and the My PC, Gaps, Score, Share and First run screens with it, cannot be opened: no button on the main screen reaches them yet. Everything the app does for a session - preflight, quiet, race watch, restore and copy - is on the main screen.
+The My PC, What SimRig checks, Score, Share a report and About screens open from the More menu at the top right of the main screen, and each has a Back button. On the first start, a short welcome card shows once. Everything the app does for a session - check, get ready, race, put back and copy - is on the main screen.
 
 ## NOT READY is normal
 
@@ -44,6 +44,8 @@ NOT READY. On a first run the app will almost certainly say this. The list start
 
 **A session.** It quiets a list of Windows services, scheduled tasks and registry values for the length of a race. It takes a snapshot first, and puts everything back afterwards. In this beta you cannot choose single items. If the app or Windows stops mid-session, a task that Quiet registers restores Windows at your next sign-in.
 
+**Hard-fault trace (optional).** Under the main button there is a tick box, "Record hard faults this session". It is off until you tick it. When it is on, the app starts a Windows trace just before it starts iRacing, and stops and reads it after it has put Windows back. It asks for the Windows prompt at each of the two, and the Windows prompt for the start comes before iRacing opens, so it is never behind the sim. The file is capped at 500 MB and is circular, so a long stint cannot fill the disk. The report is `hardfaults.csv` and `hardfaults.json` in the session folder. The large trace file is deleted when the report is made. It needs `xperf` from the Windows Performance Toolkit; without it the app says so and the race goes on. The trace changes no setting of Windows.
+
 **Windows can refuse.** Windows does not let any program change some of the items on the list. On the author's own PC, Windows refused about a quarter of the 90 items (25 or 26 in different runs). The app reports each refused item as refused. When Restore can read the record of the session, it does not blame the app for an item that it never changed.
 
 **Tuning.** On a supported PC, Apply tuning offers two display settings: Multiplane Overlay (MPO) and hardware-accelerated GPU scheduling (HAGS). It can also change the power plan in one case: a CPU with two CCDs on a plan that parks no cores. The new plan is Windows Balanced. Each change has a tick, shows the value now and the new value, and asks a second time before it writes. HAGS has no tick at the start: HAGS off stops frame generation in games that use it, and it needs a restart. Undo tuning puts back each value that Apply tuning wrote, also after the app was closed.
@@ -54,7 +56,7 @@ A supported PC has an AMD X3D CPU, an NVIDIA graphics card, Windows 11, and is n
 
 ## What it never does
 
-It does not do what it cannot restore, with one exception. One change stays: Quiet turns on the Windows Task Scheduler event log, so that race watch can read it, and leaves it on. These four rules follow:
+It does not do what it cannot restore. These four rules follow:
 
 - It does not set CPU affinity or CPU-Sets on iRacing's processes. That risks your iRacing account, whether it works or not. The only affinity the app can write is GPU interrupt affinity, on the graphics device, not on a process - and this beta does not offer that on your PC.
 - It does not overclock or undervolt, and it does not change voltage, power limits or fan curves.
@@ -92,7 +94,7 @@ Windows updates can undo what the app set. Run the preflight again after a Windo
 
 ## Contributing
 
-This repository receives one export of the app for each release. Pull requests are not merged here, because the next export would overwrite them. Send a patch by mail to simrig@rickshank.com; contributors are named in the release notes. GitHub Issues are closed for this beta.
+This repository receives one export of the app for each release. Pull requests are not merged here, because the next export would overwrite them. Send a patch by mail to simrig@rickshank.com; contributors are named in the release notes. To report a problem, use Share a report in the app, or open an issue: https://github.com/rcsracing93/simrig-console/issues/new
 
 The older batch files and the guide are in `iracing-stutter-fix`, which takes pull requests as before.
 

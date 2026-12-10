@@ -814,3 +814,93 @@ function Get-BundleScreenRow {
         })
     return , @($rows | Sort-Object -Property File)
 }
+
+# ==========================================================================
+# The session copy at session end (beta.2 item 10)
+# ==========================================================================
+
+function Get-SimRigShareCopyPlan {
+    <#
+        .SYNOPSIS
+        Whether the console copies the session folder to the share when a session ends, and where to.
+        Pure: it reads nothing, so the answer for "no share" and "no session" is the same on every PC.
+
+        .OUTPUTS
+        [pscustomobject] Copy (bool), Destination (string or $null), ReasonKey (NoShare or NoSession when Copy is false; the console turns it into the log text from the strings file).
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [AllowNull()] [AllowEmptyString()] [string] $NasRoot,
+        [AllowNull()] [AllowEmptyString()] [string] $SessionDir,
+        [AllowNull()] [AllowEmptyString()] [string] $SessionStamp
+    )
+    if ([string]::IsNullOrWhiteSpace($NasRoot)) {
+        return [pscustomobject]@{ Copy = $false; Destination = $null; ReasonKey = 'NoShare' }
+    }
+    if ([string]::IsNullOrWhiteSpace($SessionDir) -or [string]::IsNullOrWhiteSpace($SessionStamp)) {
+        return [pscustomobject]@{ Copy = $false; Destination = $null; ReasonKey = 'NoSession' }
+    }
+    return [pscustomobject]@{ Copy = $true; Destination = (Get-NasBundlePath -NasRoot $NasRoot -SessionStamp $SessionStamp); ReasonKey = $null }
+}
+
+function Copy-SimRigSessionToShare {
+    <#
+        .SYNOPSIS
+        Copies the files of the session folder (and the named extra files) to Destination on the share.
+        Runs in a second runspace, because a share that is not reachable can make Test-Path wait for many
+        seconds. It never throws and it never deletes: the answer is the Status of the returned object.
+
+        .DESCRIPTION
+        Status: Copied (every file), Partial (some files, see Message), Unreachable (the share folder is not
+        there), NoSession (no session folder), Failed (nothing could be copied). A copy over a copy of an
+        earlier Push overwrites the same names, so Push and this copy agree on the folder.
+
+        -ExtraFile is a hashtable of destination name to source path, for the console log, which is not in
+        the session folder.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Text', Justification = 'Used inside the scriptblock $say, which the analyzer does not follow.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [AllowNull()] [AllowEmptyString()] [string] $NasRoot,
+        [AllowNull()] [AllowEmptyString()] [string] $SessionDir,
+        [Parameter(Mandatory)] [string] $Destination,
+        [AllowNull()] [hashtable] $ExtraFile,
+        # The texts of the answer (keys NoSession, Unreachable, Copied, Partial), from the strings file: this runs in a
+        # second runspace that does not load it. A key that is missing shows as the key.
+        [AllowNull()] [hashtable] $Text = $null
+    )
+    $say = { param([string] $Key) if ($null -ne $Text -and $Text.ContainsKey($Key)) { [string]$Text[$Key] } else { $Key } }
+    $result = { param($Status, $Count, $Message) [pscustomobject]@{ Status = $Status; Count = $Count; Destination = $Destination; Message = $Message } }
+    try {
+        if ([string]::IsNullOrWhiteSpace($SessionDir) -or -not (Test-Path -LiteralPath $SessionDir -PathType Container)) {
+            return (& $result 'NoSession' 0 (& $say 'NoSession'))
+        }
+        if ([string]::IsNullOrWhiteSpace($NasRoot) -or -not (Test-Path -LiteralPath $NasRoot)) {
+            return (& $result 'Unreachable' 0 ((& $say 'Unreachable') -f $NasRoot))
+        }
+        [void](New-Item -ItemType Directory -Path $Destination -Force -ErrorAction Stop)
+        $copied = 0
+        $failed = [System.Collections.Generic.List[string]]::new()
+        $source = [System.Collections.Generic.List[object]]::new()
+        foreach ($f in @(Get-ChildItem -LiteralPath $SessionDir -File -ErrorAction Stop)) {
+            $source.Add([pscustomobject]@{ Name = $f.Name; Path = $f.FullName })
+        }
+        if ($null -ne $ExtraFile) {
+            foreach ($name in @($ExtraFile.Keys)) {
+                if (Test-Path -LiteralPath ([string]$ExtraFile[$name]) -PathType Leaf) { $source.Add([pscustomobject]@{ Name = [string]$name; Path = [string]$ExtraFile[$name] }) }
+            }
+        }
+        foreach ($s in $source) {
+            try { Copy-Item -LiteralPath $s.Path -Destination (Join-Path -Path $Destination -ChildPath $s.Name) -Force -ErrorAction Stop; $copied++ }
+            catch { $failed.Add(('{0}: {1}' -f $s.Name, $_.Exception.Message)) }
+        }
+        if ($failed.Count -eq 0) { return (& $result 'Copied' $copied ((& $say 'Copied') -f $copied)) }
+        if ($copied -gt 0) { return (& $result 'Partial' $copied ((& $say 'Partial') -f $copied, $failed.Count, ($failed -join '; '))) }
+        return (& $result 'Failed' 0 ($failed -join '; '))
+    }
+    catch {
+        return (& $result 'Failed' 0 $_.Exception.Message)
+    }
+}

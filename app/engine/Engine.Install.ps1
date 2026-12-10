@@ -111,7 +111,7 @@ function Get-SimRigShipItem {
             'SimRig.Actions.ps1', 'SimRig.SelfTest.ps1', 'SimRig.Strings.ps1', 'SimRig.Share.ps1',
             'SimRig.Logger.ps1', 'SimRig.Actions.Defender.ps1', 'quiet-list.psd1', 'known-good.psd1', 'my-apps.psd1',
             'SHA256SUMS', 'VERSIONS.md', 'README.md', 'Setup.cmd', 'Install-SimRig.ps1', 'simrig.ico',
-            'RESTORE-NOW.cmd', 'SimRig.RestoreNow.ps1', 'SimRig.ChildLog.ps1', 'LICENSE'
+            'RESTORE-NOW.cmd', 'SimRig.RestoreNow.ps1', 'SimRig.ChildLog.ps1', 'SimRig.Beta2Test.ps1', 'LICENSE'
         )
         Directory = @('engine', 'discover', 'rules', 'profiles')
     }
@@ -1005,6 +1005,54 @@ function Get-SimRigUninstallReadiness {
         Ready = $true; OfferRestore = $false; OfferUndo = $false
         Reason = 'Nothing this app changed is still applied.'
     }
+}
+
+function ConvertTo-SimRigNormalWindowsPath {
+    <#
+        .SYNOPSIS
+        A Windows path with '/' turned into '\', the '.' and '..' parts resolved, and no trailing '\'
+        (review P3 fix 6). Pure string work, with no disk read, so it gives the same answer on every
+        platform; on Windows it is what [IO.Path]::GetFullPath gives for an absolute path. A '..' never
+        goes above the drive or the share. A blank path gives ''.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowNull()] [AllowEmptyString()] [string] $Path)
+    if ($null -eq $Path) { return '' }
+    $p = $Path.Replace('/', '\')
+    $root = ''
+    if ($p -match '^([A-Za-z]:)(\\|$)') { $root = $Matches[1]; $p = $p.Substring(2) }
+    elseif ($p.StartsWith('\\')) { $root = '\\'; $p = $p.Substring(2) }
+    $stack = [System.Collections.Generic.List[string]]::new()
+    foreach ($part in ($p -split '\\')) {
+        if ($part -eq '' -or $part -eq '.') { continue }
+        if ($part -eq '..') { if ($stack.Count -gt 0) { $stack.RemoveAt($stack.Count - 1) }; continue }
+        $stack.Add($part)
+    }
+    if ($stack.Count -eq 0) { return $root }
+    if ($root -eq '\\') { return $root + ($stack -join '\') }
+    if ($root -eq '' -and -not $Path.Replace('/', '\').StartsWith('\')) { return ($stack -join '\') }
+    return $root + '\' + ($stack -join '\')
+}
+
+function Test-SimRigPathHoldsPath {
+    <#
+        .SYNOPSIS
+        True when Outer is the same folder as Inner or a folder above it (Windows paths, any case).
+        /removedata uses it so that it never deletes the session root C:\SimRacer, which is shared,
+        or a folder that holds it (beta.2 item 3). Pure string work.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)] [string] $Outer,
+        [Parameter(Mandatory)] [string] $Inner
+    )
+    $o = ConvertTo-SimRigNormalWindowsPath -Path $Outer
+    $i = ConvertTo-SimRigNormalWindowsPath -Path $Inner
+    if ($o -eq '' -or $i -eq '') { return $true }
+    if ($o -ieq $i) { return $true }
+    return $i.StartsWith($o + '\', [System.StringComparison]::OrdinalIgnoreCase)
 }
 
 function Get-SimRigUninstallPlan {

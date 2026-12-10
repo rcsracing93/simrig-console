@@ -33,24 +33,30 @@ on:
 permissions:
   contents: read
 
+# beta.2 item 7. Two jobs, so that no step that runs another person's action holds a token that can write a release.
+# The job zip builds and attests with contents: read. The job draft is the only one with contents: write, it runs
+# one pinned action (download-artifact) and one command (gh release create), and nothing else. Each action is pinned
+# by the hash of its commit, with the tag in a comment: a tag can be moved, a hash cannot.
 jobs:
   zip:
     runs-on: ubuntu-latest
     permissions:
-      # write, not read: the last step runs 'gh release create' with this job's token,
-      # which needs contents: write to make a release. The beta.1 run of 2026-10-22 failed
-      # at that step with read (record of unit release-perm, Fault 1). The top level
-      # stays read.
-      contents: write
+      contents: read
       # Both are required by actions/attest-build-provenance: it signs with a workflow
       # OIDC token and writes the attestation to the repo's attestation store.
       id-token: write
       attestations: write
+    outputs:
+      version: ${{ steps.what.outputs.version }}
+      commit: ${{ steps.what.outputs.commit }}
+      zip: ${{ steps.what.outputs.zip }}
+      is_tag: ${{ steps.what.outputs.is_tag }}
+      zip_sha256: ${{ steps.pack.outputs.zip_sha256 }}
     defaults:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Where is the app in this checkout
         id: where
@@ -163,37 +169,66 @@ jobs:
           }
           ('{0} entries' -f $names.Count) | Write-Output
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.what.outputs.zip }}
           path: ${{ steps.pack.outputs.zip_path }}
           if-no-files-found: error
 
       - name: Build-provenance attestation
-        uses: actions/attest-build-provenance@v1
+        uses: actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018 # v1.4.4
         with:
           subject-path: ${{ steps.pack.outputs.zip_path }}
 
-      - name: Draft pre-release (tag builds only, never published)
-        if: steps.what.outputs.is_tag == 'true'
+  draft:
+    # Tag builds only. needs: zip, so a zip that failed its checks never reaches a release. contents: write is here and
+    # nowhere else. No checkout: the zip comes from the artifact of the job zip, and gh needs only the repo name.
+    needs: zip
+    if: needs.zip.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Get the zip of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.zip.outputs.zip }}
+          path: ${{ runner.temp }}/zip
+
+      - name: Draft pre-release (never published)
+        # The values come in through env: and are read as $env: in the script, never as ${{ }} inside it (review P7 note).
         env:
           GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          ZIP_NAME: ${{ needs.zip.outputs.zip }}
+          VERSION: ${{ needs.zip.outputs.version }}
+          COMMIT: ${{ needs.zip.outputs.commit }}
+          ZIP_SHA256: ${{ needs.zip.outputs.zip_sha256 }}
         run: |
           # Draft. A draft is visible only to the repo's maintainers, and publishing it is
           # one of Rick's approval batches. This workflow's job ends at "ready to look at".
+          $zipDir = Join-Path $env:RUNNER_TEMP 'zip'
+          # The one zip in the folder must be the zip that the job zip named.
+          $zips = @(Get-ChildItem -LiteralPath $zipDir -Filter '*.zip' -File -ErrorAction SilentlyContinue)
+          if ($zips.Count -ne 1 -or $zips[0].Name -ne $env:ZIP_NAME) { throw ('expected exactly one zip named {0} in {1}, found: {2}' -f $env:ZIP_NAME, $zipDir, (($zips | ForEach-Object Name) -join ', ')) }
+          $zipPath = $zips[0].FullName
           $notes = @(
-              ('SimRig Console {0}' -f '${{ steps.what.outputs.version }}'),
+              ('SimRig Console {0}' -f $env:VERSION),
               '',
-              ('Commit: {0}' -f '${{ steps.what.outputs.commit }}'),
-              ('Zip SHA256: {0}' -f '${{ steps.pack.outputs.zip_sha256 }}'),
+              ('Commit: {0}' -f $env:COMMIT),
+              ('Zip SHA256: {0}' -f $env:ZIP_SHA256),
               '',
               'Check the SHA256 above against the zip you downloaded before running Setup.cmd.'
           ) -join "`n"
           $notesFile = Join-Path $env:RUNNER_TEMP 'notes.md'
           Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8
-          gh release create '${{ github.ref_name }}' '${{ steps.pack.outputs.zip_path }}' `
-              --repo '${{ github.repository }}' `
-              --title ('SimRig Console {0}' -f '${{ steps.what.outputs.version }}') `
+          gh release create $env:REF_NAME $zipPath `
+              --repo $env:REPO `
+              --title ('SimRig Console {0}' -f $env:VERSION) `
               --notes-file $notesFile `
               --draft --prerelease
           if ($LASTEXITCODE -ne 0) { throw "gh release create exited $LASTEXITCODE" }

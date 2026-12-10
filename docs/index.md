@@ -1,6 +1,6 @@
 # SimRig Console (beta)
 
-> **This is a beta.** It is for a small group of testers. On a first run it will almost certainly say NOT READY. That is normal.
+> **This is a beta.** It is for a small group of testers. On a first run it will almost certainly say that there are things to look at, and that you can still race. That is normal.
 
 A Windows app that reads your PC, shows what it found, and offers changes that it can put back, with one exception.
 It is the successor of the bat files in [iracing-stutter-fix](https://github.com/rcsracing93/iracing-stutter-fix). The bat files still work and stay there. New work goes into SimRig Console.
@@ -29,15 +29,17 @@ It shows each item it changed, and puts it back. It does not promise a better fr
 ## Safety
 
 The point of the app is a way to undo any change. It saves each item before it changes it, and puts it back after.
-One exception: Quiet turns on the Windows Task Scheduler event log and leaves it on.
+This includes the Windows Task Scheduler event log: Quiet turns it on, and Restore puts it back as it was.
 If the app does not start and Windows is still quiet, run `RESTORE-NOW.cmd`. It puts the session values back without the app.
 Read the source before you run it. It is PowerShell and .cmd files, and you should know what will run on your PC.
 SimRig Console is co-developed with Claude (Anthropic's AI). Claude was also the analysis tool that identified the fixes in the original stutter guide.
 
 ## What to expect
 
-On a first run the app will almost certainly say NOT READY. That is the normal result.
+On a first run the app will almost certainly say that there are things to look at, and that you can still race. That is the normal result.
 The check compares your PC with a known good state for a race, and a PC that nobody has set up for racing does not match it.
+
+*These pictures are from beta.1. The main screen is new in beta.2.*
 
 ![SimRig Console after a dry run: 79 changes planned, machine state unchanged](https://raw.githubusercontent.com/rcsracing93/simrig-console/main/docs/screenshots/simrig-dry-run.png)
 
@@ -51,7 +53,7 @@ These pictures come from a test run of the app on a Windows virtual machine, not
 
 ## Install
 
-Download and install steps are on the [release page](https://github.com/rcsracing93/simrig-console/releases/tag/v4.2.0-beta.1).
+Download and install steps are on the [release page](https://github.com/rcsracing93/simrig-console/releases).
 Check the SHA256 first.
 
 ## Known issues

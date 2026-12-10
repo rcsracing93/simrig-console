@@ -13,7 +13,9 @@
 
     Operations
       Quiet    snapshot every quiet-list item, register the deadman logon task,
-               apply the quiet in Order, read every item back.
+               apply the quiet in Order, read every item back. With -BaselineSessionDir
+               (Race anyway) it may start while an unfinished session's marker exists:
+               that session's snapshot is the baseline of the new snapshot.
       Restore  replay the snapshot (fallback defaults only if it is missing),
                delete registry keys v4 created, read back, "Windows healthy"
                verdict. A green restore removes the marker and the deadman.
@@ -41,7 +43,7 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Quiet', 'Restore', 'Undo', 'Fix', 'Deadman', 'SelfTest', 'FixGpu', 'ApplyTuning', 'UndoTuning', 'TraceStart', 'TraceStop')]
+    [ValidateSet('Quiet', 'Restore', 'Undo', 'Fix', 'Deadman', 'SelfTest', 'FixGpu', 'UndoGpu', 'ApplyTuning', 'UndoTuning', 'TraceStart', 'TraceStop')]
     [string] $Operation,
 
     [ValidatePattern('^[0-9a-fA-F-]{8,64}$')]
@@ -74,6 +76,14 @@ param(
     [ValidateSet('Display', 'All')]
     [string] $GpuScope = 'Display',
 
+    # Quiet only, "Race anyway" (2026-11-08): the folder of an unfinished session. Quiet then starts a new
+    # session on top of it instead of refusing: the old snapshot is the baseline of the new one. The folder
+    # must be the one that the active-session marker names, so a wrong value is a refusal, not a guess.
+    [string] $BaselineSessionDir,
+
+    # TraceStart only (review P8 fix 6): the reduced flags, with no FILE_IO. Only the rig test of beta.2 passes it.
+    [switch] $Reduced,
+
     [string] $Root = 'C:\SimRacer'
 )
 
@@ -96,8 +106,12 @@ foreach ($discoverPart in @(Get-ChildItem -LiteralPath (Join-Path -Path $PSScrip
 
 $script:DeadmanTaskPath = '\SimRig\'
 $script:DeadmanTaskName = 'SimRigV4-Deadman'
+# The deadman also runs on a clock, not only at sign-in (2026-11-08): the rig stays signed in for days, so a
+# sign-in trigger alone never fired and Windows stayed quiet overnight (sessions of 2026-11-05 and 2026-11-06).
+$script:DeadmanRepeatMinutes = 30
 $script:IsWhatIf = [bool]$WhatIfPreference
 $script:UserSid = $UserSid
+$script:BaselineSessionDir = $BaselineSessionDir
 # Set when a run could not finish everything and the session must stay open, even
 # where the items it did touch all came back (flag 4).
 $script:KeepMarker = $false
@@ -515,19 +529,25 @@ function Stop-SimRigProcess {
     return 'Done'
 }
 
-function Enable-SimRigTaskLog {
-    <# TODO 2.3: the TaskScheduler/Operational log must be on for race watch. Idempotent; not restored. #>
+function Set-SimRigTaskLogEnabled {
+    <#
+        TODO 2.3: the TaskScheduler/Operational log must be on for race watch (Quiet turns it on).
+        beta.2 item 1: the snapshot saves its state and Restore puts it back (Enabled $false), so
+        the same writer turns it off. Idempotent, and it reads the state back: a change that did
+        not take throws, and the step is Failed. wevtutil.exe, not EventLogConfiguration, so the
+        fake machine of the tests sees the write.
+    #>
     [CmdletBinding(SupportsShouldProcess)]
-    param()
-    if (Test-SimRigTaskLogEnabled) { return 'Done' }
-    $cfg = [System.Diagnostics.Eventing.Reader.EventLogConfiguration]::new('Microsoft-Windows-TaskScheduler/Operational')
-    try {
-        if (-not $PSCmdlet.ShouldProcess('TaskScheduler/Operational log', 'enable')) { return 'WhatIf' }
-        $cfg.IsEnabled = $true
-        $cfg.SaveChanges()
-        return 'Done'
-    }
-    finally { $cfg.Dispose() }
+    param([Parameter(Mandatory)] [bool] $Enabled)
+    if ((Get-SimRigTaskLogState) -eq $Enabled) { return 'Done' }
+    $word = if ($Enabled) { 'enable' } else { 'disable' }
+    if (-not $PSCmdlet.ShouldProcess('TaskScheduler/Operational log', $word)) { return 'WhatIf' }
+    $flag = if ($Enabled) { '/e:true' } else { '/e:false' }
+    $out = & wevtutil.exe 'sl' 'Microsoft-Windows-TaskScheduler/Operational' $flag 2>&1
+    if ($LASTEXITCODE -ne 0) { throw ('wevtutil could not {0} the task log (exit {1}): {2}' -f $word, $LASTEXITCODE, (@($out) -join ' ').Trim()) }
+    $now = Get-SimRigTaskLogState
+    if ($now -ne $Enabled) { throw ('the task log is still {0} after wevtutil' -f $(if ($null -eq $now) { 'unreadable' } elseif ($now) { 'on' } else { 'off' })) }
+    return 'Done'
 }
 
 function Invoke-SimRigStep {
@@ -566,7 +586,9 @@ function Invoke-SimRigStep {
                 Set-SimRigDefenderRealtime -On ([bool]$a.On) -WhatIf:$script:IsWhatIf
             }
             'CloseProcess' { Stop-SimRigProcess -Name $a.Name -WhatIf:$script:IsWhatIf }
-            'EnableTaskLog' { Enable-SimRigTaskLog -WhatIf:$script:IsWhatIf }
+            'EnableTaskLog' { Set-SimRigTaskLogEnabled -Enabled $true -WhatIf:$script:IsWhatIf }
+            # beta.2 item 1: Restore puts the log back to the state of the snapshot.
+            'SetTaskLog' { Set-SimRigTaskLogEnabled -Enabled ([bool]$a.Enabled) -WhatIf:$script:IsWhatIf }
             'RegisterDeadman' { $message = "$script:DeadmanTaskPath$script:DeadmanTaskName"; Register-SimRigDeadman -UserSid ([string]$a.UserSid) -WhatIf:$script:IsWhatIf }
             default { throw "Unknown op '$($Step.Op)'" }
         }
@@ -742,9 +764,16 @@ function Register-SimRigDeadman {
         $trigger = New-ScheduledTaskTrigger -AtLogOn
         Write-ActionLog '[WARN] deadman: no -UserSid, so it triggers at any sign-in and will skip the per-user items'
     }
+    # A second trigger: every 30 minutes, for ten years (Task Scheduler has no "forever" that every build of
+    # New-ScheduledTaskTrigger accepts). The run it starts skips while iRacing or a live console is racing
+    # (Get-SimRigDeadmanSkipReason), restores otherwise, and removes the task after a green restore. The sign-in
+    # trigger stays first: the Actions tests and the flag 4 checks read it.
+    $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes($script:DeadmanRepeatMinutes) `
+        -RepetitionInterval (New-TimeSpan -Minutes $script:DeadmanRepeatMinutes) -RepetitionDuration (New-TimeSpan -Days 3650)
+    Write-ActionLog ('deadman: also every {0} minutes' -f $script:DeadmanRepeatMinutes)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
-    [void](Register-ScheduledTask -TaskPath $script:DeadmanTaskPath -TaskName $script:DeadmanTaskName -Action $action -Trigger $trigger `
-            -Principal $principal -Settings $settings -Force -Description 'SimRig v4: restores Windows at sign-in if a race session was never restored. Removes itself after a green restore.')
+    [void](Register-ScheduledTask -TaskPath $script:DeadmanTaskPath -TaskName $script:DeadmanTaskName -Action $action -Trigger @($trigger, $repeat) `
+            -Principal $principal -Settings $settings -Force -Description 'SimRig v4: restores Windows at sign-in and every 30 minutes if a race session was never restored, unless the sim or a live console race watch is running. Removes itself after a green restore.')
     return 'Done'
 }
 
@@ -762,6 +791,48 @@ function Unregister-SimRigDeadman {
 # Operations
 # --------------------------------------------------------------------------
 
+function Build-ActionBaselineRefusal {
+    <# The answer of Get-ActionBaseline when the session cannot be the baseline. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Reason)
+    return [pscustomobject]@{ Ok = $false; Reason = $Reason; SessionId = $null; Dir = $null; SnapshotPath = $null; Snapshot = $null }
+}
+
+function Get-ActionBaseline {
+    <#
+        "Race anyway". Decides whether the session that the active marker names may be the baseline of
+        a new Quiet, and reads its snapshot. Never throws.
+
+        The folder comes from the command line, which the console builds from a file that an
+        unelevated program can write, so it is not trusted: it must be the folder the marker names,
+        and the snapshot must be the file the marker names, at the path Restore also accepts, with
+        no link in it, and a schema this app understands. A snapshot that cannot be used means no
+        baseline, and then the answer is the old refusal: Restore (which falls back to the defaults
+        of the quiet list) is still there.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] $Marker)
+
+    $markerDir = [string](Get-KnownGoodField -Entry $Marker -Name 'SessionDir')
+    $markerId = [string](Get-KnownGoodField -Entry $Marker -Name 'SessionId')
+    if ([string]::IsNullOrWhiteSpace($markerDir)) { return (Build-ActionBaselineRefusal -Reason 'Refused: the session marker names no session folder, so there is no baseline. Run Restore or Undo first.') }
+    if (-not ($markerDir.TrimEnd('\', '/') -ieq $script:BaselineSessionDir.TrimEnd('\', '/'))) {
+        return (Build-ActionBaselineRefusal -Reason ('Refused: the baseline folder {0} is not the unfinished session that the marker names ({1}). Nothing was changed.' -f $script:BaselineSessionDir, $markerDir))
+    }
+    $snapPath = [string](Get-KnownGoodField -Entry $Marker -Name 'SnapshotPath')
+    $roots = @($script:Paths.Sessions, ($script:Paths.Logs + '\selftest'))
+    if ([string]::IsNullOrWhiteSpace($snapPath) -or
+        -not (Test-SimRigTuningRecordPath -Path $snapPath -Sessions $roots -FileName 'snapshot.json') -or
+        $null -ne (Find-SimRigPathLink -Root $script:Paths.Root -Path $snapPath)) {
+        return (Build-ActionBaselineRefusal -Reason ('Refused: the snapshot of the unfinished session ({0}) is not a file in the sessions folder of the app, so it cannot be the baseline. Run Restore first.' -f $snapPath))
+    }
+    $snap = Read-SimRigJson -Path $snapPath
+    if ($null -eq $snap) { return (Build-ActionBaselineRefusal -Reason ('Refused: the snapshot of the unfinished session ({0}) cannot be read, so it cannot be the baseline. Run Restore first.' -f $snapPath)) }
+    $schema = Get-SimRigSchemaVerdict -Found ([string](Get-KnownGoodField -Entry $snap -Name 'Schema')) -Expected 'simrig.snapshot/1'
+    if (-not $schema.Ok) { return (Build-ActionBaselineRefusal -Reason ('Refused: ' + $schema.Reason)) }
+    return [pscustomobject]@{ Ok = $true; Reason = $null; SessionId = $markerId; Dir = $markerDir; SnapshotPath = $snapPath; Snapshot = $snap }
+}
+
 function Invoke-QuietOperation {
     [CmdletBinding()]
     param([Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Item, [string] $Dir = $SessionDir)
@@ -774,12 +845,30 @@ function Invoke-QuietOperation {
         Write-ActionLog 'no items selected - nothing written'
         return
     }
+    $baseline = $null
     if (-not $script:IsWhatIf -and (Test-Path -LiteralPath $script:Paths.ActiveMarker)) {
         $m = Read-SimRigJson -Path $script:Paths.ActiveMarker
         $sid = if ($null -ne $m) { $m.SessionId } else { 'unknown' }
-        $script:Errors.Add("Refused: session $sid was never restored. Its snapshot is the only record of the real prior state. Run Restore or Undo first.")
-        $script:ExitCode = $script:Codes.Refused
-        return
+        if ($script:BaselineSessionDir) {
+            # Race anyway. The marker is allowed only when it belongs to the baseline session that the console
+            # named, and that session's snapshot can be read. Anything else is the old refusal.
+            $baseline = Get-ActionBaseline -Marker $m
+            if (-not $baseline.Ok) {
+                $script:Errors.Add($baseline.Reason)
+                Write-ActionLog ('[FAIL] baseline refused: {0}' -f $baseline.Reason)
+                $script:ExitCode = $script:Codes.Refused
+                return
+            }
+            Write-ActionLog ('baseline: the unfinished session {0} is the baseline of this quiet; its marker is replaced, its snapshot and the deadman task are kept' -f $baseline.SessionId)
+        }
+        else {
+            $script:Errors.Add("Refused: session $sid was never restored. Its snapshot is the only record of the real prior state. Run Restore or Undo first.")
+            $script:ExitCode = $script:Codes.Refused
+            return
+        }
+    }
+    elseif ($script:BaselineSessionDir -and -not $script:IsWhatIf) {
+        Write-ActionLog ('[NOTE] baseline {0} was asked for but there is no active marker any more; this is an ordinary quiet from the state read now' -f $script:BaselineSessionDir)
     }
     if (-not $Dir) { throw 'Quiet needs -SessionDir' }
     $snapName = if ($script:IsWhatIf) { 'snapshot-dryrun.json' } else { 'snapshot.json' }
@@ -787,6 +876,7 @@ function Invoke-QuietOperation {
     # REVIEW-night-o2-e0cab04.md: a folder at quiet-record.json gave text 5 after the quiet).
     $finalName = @((Join-Path $Dir $snapName))
     if (-not $script:IsWhatIf) { $finalName += @((Join-Path $Dir 'quiet-record.json'), $script:Paths.ActiveMarker) }
+    if ($null -ne $baseline) { $finalName += @((Join-Path $baseline.Dir 'abandoned.json')) }
     $finalRefusal = Get-ActionFinalNameRefusal -Path $finalName
     if ($finalRefusal) {
         $script:Errors.Add($finalRefusal)
@@ -797,14 +887,49 @@ function Invoke-QuietOperation {
 
     $sessionId = Split-Path -Path $Dir -Leaf
     $before = Get-TimedItemState -Item $Item -Label 'before quiet'
-    $snapshot = Build-Snapshot -QuietItem $Item -State $before -TakenAt (Get-Date) -SessionId $sessionId
+    # beta.2 item 1: the state of the task log before this quiet turns it on. $null (not readable) is not saved.
+    $taskLogBefore = Get-SimRigTaskLogState
+    $snapshot = Build-Snapshot -QuietItem $Item -State $before -TakenAt (Get-Date) -SessionId $sessionId -TaskLogEnabled $taskLogBefore
+    if ($null -eq $taskLogBefore) { Write-ActionLog '[WARN] the task log state could not be read; the snapshot does not save it, and Restore leaves the log as it is' }
+    $unrestored = @()
+    if ($null -ne $baseline) {
+        $merge = Merge-BaselineSnapshot -Snapshot $snapshot -Baseline $baseline.Snapshot -BaselineSessionId $baseline.SessionId
+        $snapshot = $merge.Snapshot
+        Write-ActionLog ('baseline {0}: {1} item(s) take the value of its snapshot, {2} take the value read now' -f $baseline.SessionId, @($merge.Inherited).Count, @($merge.FromNow).Count)
+        if (@($merge.BaselineOnly).Count -gt 0) {
+            Write-ActionLog ('[WARN] baseline {0}: {1} item(s) of its snapshot are not in this quiet list, so the restore of this session will not touch them: {2}' -f $baseline.SessionId, @($merge.BaselineOnly).Count, (@($merge.BaselineOnly) -join ', '))
+        }
+        # What the old session left unrestored: the items where Windows now differs from the old snapshot. These
+        # are the items that matter, so each is logged, and they go in the record of the old session.
+        $inheritedExpected = @($snapshot.Items | Where-Object { $_.Kind -ne 'Process' -and $_.PSObject.Properties['InheritedFrom'] })
+        $unrestored = @(Compare-ItemState -QuietItem $Item -Expected $inheritedExpected -Actual $before | Where-Object { -not $_.Match })
+        foreach ($u in $unrestored) {
+            Write-ActionLog ('[BASELINE] {0} {1}: the old snapshot has {2}, Windows has {3} now. The new snapshot keeps {2}.' -f $u.Id, $u.Field, $u.Expected, $u.Actual)
+        }
+    }
     $script:SnapshotPath = Join-Path $Dir $snapName
     Write-JsonFileAtomic -Path $script:SnapshotPath -InputObject $snapshot
     Write-ActionLog ("snapshot of {0} items -> {1}" -f @($before).Count, $script:SnapshotPath)
 
     if (-not $script:IsWhatIf) {
+        $priorId = $null; $priorDir = $null
+        if ($null -ne $baseline) {
+            # The record of the old session, before its marker is replaced. It is information, not a guard: a
+            # failure to write it is a Warn, and the new snapshot still holds every inherited value.
+            $priorId = $baseline.SessionId; $priorDir = $baseline.Dir
+            try {
+                $abandoned = Build-AbandonedRecord -SessionId $baseline.SessionId -SupersededBy $sessionId -SnapshotPath $baseline.SnapshotPath -Unrestored $unrestored -At (Get-Date)
+                Write-JsonFileAtomic -Path (Join-Path $baseline.Dir 'abandoned.json') -InputObject $abandoned
+                Write-ActionLog ('baseline: {0} marked "abandoned - restore partial" ({1} item(s) differ from its snapshot) -> {2}' -f $baseline.SessionId, @($unrestored).Count, (Join-Path $baseline.Dir 'abandoned.json'))
+            }
+            catch {
+                $script:Errors.Add(('Warn: the record abandoned.json could not be written in the old session folder: {0}' -f $_.Exception.Message))
+                Write-ActionLog ('[WARN] abandoned.json not written: {0}' -f $_.Exception.Message)
+            }
+        }
         # Marker first, then deadman, then the quiet: a crash from here on is recoverable.
-        $marker = Build-ActiveMarker -SessionId $sessionId -SessionDir $Dir -SnapshotPath $script:SnapshotPath -QuietAt (Get-Date) -UserSid $script:UserSid
+        $marker = Build-ActiveMarker -SessionId $sessionId -SessionDir $Dir -SnapshotPath $script:SnapshotPath -QuietAt (Get-Date) -UserSid $script:UserSid `
+            -PriorSessionId $priorId -PriorSessionDir $priorDir
         $bb = Get-SimRigBackblazeLastBackup
         $marker['BackblazeLastBackup'] = if ($null -ne $bb) { Format-SimRigTime -Time $bb } else { $null }
         Write-JsonFileAtomic -Path $script:Paths.ActiveMarker -InputObject $marker
@@ -996,6 +1121,50 @@ function Get-ActionTuningSupport {
     return [pscustomobject]@{ State = $support.State; Reason = $support.Reason; RigProfile = $context.RigProfile; Machine = $context.Machine }
 }
 
+function Get-ActionDeadmanSkipReason {
+    <# Reads the machine for Get-SimRigDeadmanSkipReason: the two iRacing processes and the heartbeat file of the console. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    $name = Get-SimRigIRacingProcessName
+    $sim = [bool](Get-Process -Name $name.Sim -ErrorAction SilentlyContinue)
+    $ui = [bool](Get-Process -Name $name.Ui -ErrorAction SilentlyContinue)
+    $heartbeat = $null
+    if (Test-Path -LiteralPath $script:Paths.WatchHeartbeat) { $heartbeat = (Get-Item -LiteralPath $script:Paths.WatchHeartbeat).LastWriteTime }
+    return (Get-SimRigDeadmanSkipReason -SimRunning $sim -UiRunning $ui -HeartbeatAt $heartbeat -Now (Get-Date))
+}
+
+function Invoke-SimRigTraceStopAtPutBack {
+    <#
+        Review P6 fix 10. A put back (the console's, the deadman's, the one after a sign-in) stops a hard-fault trace of the app that is
+        still running, so that the kernel logger does not run on after the session is over. It acts only when the session folder of the marker
+        is a folder under the sessions folder of the app (no link), holds a trace file that the app made (hardfaults.<32 hex>.etl) and
+        the kernel logger runs. It only stops the logger: the file stays, and the console's Trace Stop converts and reads it later.
+    #>
+    [CmdletBinding()]
+    [OutputType([void])]
+    param([AllowNull()] [string] $SessionDir)
+    if ([string]::IsNullOrWhiteSpace($SessionDir)) { return }
+    $sessionsRoot = [string]$script:Paths.Sessions
+    if ((ConvertTo-SimRigNormalWindowsPath -Path $SessionDir) -ieq (ConvertTo-SimRigNormalWindowsPath -Path $sessionsRoot)) { return }
+    if (-not (Test-SimRigPathHoldsPath -Outer $sessionsRoot -Inner $SessionDir)) { return }
+    if ($null -ne (Find-SimRigPathLink -Root $script:Paths.Root -Path $SessionDir)) { return }
+    $found = @(Get-ChildItem -LiteralPath $SessionDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^hardfaults\.[0-9a-f]{32}\.etl$' })
+    if ($found.Count -eq 0) { return }
+    $xperf = Resolve-XperfPath
+    if (-not $xperf) { return }
+    if (-not (Test-KernelLoggerRunning -XperfPath $xperf)) { return }
+    Write-ActionLog 'a trace of the app is still running at put back: stopping the kernel logger'
+    if ($script:IsWhatIf) { Write-ActionLog '[WHATIF] xperf -stop (trace of the app, at put back)'; return }
+    # Review P6 round 2, fix 4b: a log line only. It is no step, so it can never turn a good put back red, and the verdict and the exit
+    # code are the same with and without a trace.
+    # Assign, then splat: Get-SimRigHardFaultCommand returns the comma form, and @() around the call would nest the list into one argument.
+    $stopArgument = Get-SimRigHardFaultCommand -Phase Stop
+    $output = & $xperf @stopArgument 2>&1
+    $code = $LASTEXITCODE
+    Write-ActionLog ('[{0}] xperf -stop at put back -> {1} {2}' -f $(if ($code -eq 0) { 'OK' } else { 'WARN' }), $code, (($output | Out-String) -replace '\s+', ' ').Trim())
+}
+
 function Invoke-RestoreOperation {
     [CmdletBinding()]
     param([Parameter(Mandatory)] [object[]] $Item, [Parameter(Mandatory)] [hashtable] $KnownGood, [string[]] $Only)
@@ -1011,6 +1180,17 @@ function Invoke-RestoreOperation {
         if ($Operation -eq 'Undo') {
             $script:Errors.Add('Nothing to undo: no active v4 session. Windows was already restored.')
             $script:ExitCode = $script:Codes.Done
+            return
+        }
+    }
+    # The deadman runs on a clock now, so it can wake while a race is on. A session in progress is not restored under
+    # the racer: log it and leave the marker and the task as they are, to try again in 30 minutes. This is after the
+    # "no marker" case on purpose: with nothing to restore the task removes itself whatever is running.
+    if ($Operation -eq 'Deadman') {
+        $skipReason = Get-ActionDeadmanSkipReason
+        if ($skipReason) {
+            Write-ActionLog ('deadman: skipped, no restore - {0}. It runs again in {1} minutes.' -f $skipReason, $script:DeadmanRepeatMinutes)
+            $script:Errors.Add(('Deadman skipped: {0}.' -f $skipReason))
             return
         }
     }
@@ -1117,6 +1297,15 @@ function Invoke-RestoreOperation {
     foreach ($step in @($plan)) {
         $script:Steps.Add((Invoke-SimRigStep -Step $step -ItemById $byId))
     }
+    # beta.2 item 1: the task log back to the state the snapshot saved. Not with an id list (Fix names items), and
+    # not for a snapshot without the field (sessions before beta.2): then the log is left as it is.
+    if (-not $Only) {
+        $taskLogStep = Get-TaskLogRestoreStep -Snapshot $snapshot -CurrentEnabled (Get-SimRigTaskLogState)
+        if ($null -ne $taskLogStep) {
+            $script:Steps.Add((Invoke-SimRigStep -Step $taskLogStep -ItemById @{}))
+            Write-ActionLog ('task log: put back to {0} (the snapshot)' -f $(if ($taskLogStep.Arg.Enabled) { 'on' } else { 'off' }))
+        }
+    }
 
     $after = Get-TimedItemState -Item $Item -Label 'restore read-back'
     # RF-2: the step status from the value that was read.
@@ -1158,6 +1347,14 @@ function Invoke-RestoreOperation {
     }
     elseif (-not $script:Verdict.Green) {
         Write-ActionLog '[FAIL] restore is not green - marker and deadman kept so Fix and the next sign-in can finish it'
+    }
+
+    # Review P6 fix 10 and round 2 fix 4: whoever puts Windows back also stops a trace of the app that is still running (the deadman after
+    # a crash, a restore after a closed window). It comes after the put back steps, the read-back and the verdict, so it never stops or
+    # delays the put back, and a throw in it is only logged. The console stops and reads its own trace after its put back, as before.
+    if ($null -ne $marker -and $Operation -in @('Restore', 'Undo', 'Deadman')) {
+        try { Invoke-SimRigTraceStopAtPutBack -SessionDir ([string](Get-KnownGoodField -Entry $marker -Name 'SessionDir')) }
+        catch { Write-ActionLog ('[WARN] the trace stop at put back did not run: {0}' -f $_.Exception.Message) }
     }
 }
 
@@ -1208,6 +1405,25 @@ function Invoke-FixGpuOperation {
         $script:Errors.Add("No present $vendor device found - nothing to steer.")
         $script:ExitCode = $script:Codes.StepFailed
         return
+    }
+    # Review P8 fix 2: the state that is found is saved before the first write, so that UndoGpu can put it back exactly (the rig test
+    # of beta.2 uses it). Only the functions that this run writes. Written only when the session folder passes the same check as
+    # the tuning record; with no folder, nothing is saved.
+    # A second Fix in the same folder keeps the first record: that one holds the state that was really found.
+    if ($SessionDir -and -not $script:IsWhatIf -and $null -eq (Get-ActionTuningPathRefusal -Dir $SessionDir) -and
+        -not (Test-Path -LiteralPath (Join-Path -Path $SessionDir -ChildPath 'gpu-found.json'))) {
+        $foundRow = @($targets | Where-Object { $_.NeedsWrite } | ForEach-Object {
+                [ordered]@{ InstanceId = [string]$_.InstanceId
+                    DevicePolicy = $(if ($null -eq $_.CurrentPolicy) { $null } else { [int]$_.CurrentPolicy })
+                    Mask = $(if ($null -eq $_.CurrentMask) { $null } else { ([uint64]$_.CurrentMask).ToString([System.Globalization.CultureInfo]::InvariantCulture) }) }
+            })
+        # Review P8 round 2, nit 5: a disk error here is a log line; it must not stop the Fix of the Start racing click.
+        try {
+            Initialize-ActionFolder -Folder @($SessionDir)
+            Write-JsonFileAtomic -Path (Join-Path -Path $SessionDir -ChildPath 'gpu-found.json') -InputObject ([ordered]@{ Schema = 'simrig.gpu-found/1'; Row = $foundRow })
+            Write-ActionLog ('GPU steering: the found state of {0} function(s) saved in gpu-found.json' -f $foundRow.Count)
+        }
+        catch { Write-ActionLog ('[WARN] the found GPU state was not saved ({0}); the Fix goes on' -f $_.Exception.Message) }
     }
     $seq = 0
     foreach ($t in $targets) {
@@ -1274,6 +1490,93 @@ function Invoke-FixGpuOperation {
     if (-not $script:IsWhatIf -and @($script:Steps | Where-Object { $_.Op -eq 'RestartDevice' -and $_.Status -ne 'Done' }).Count -gt 0) {
         $script:Errors.Add('Policy written, but a device did not restart: restart Windows is NOT a fix here (the ID changes at boot) - tell Claude.')
     }
+}
+
+function Invoke-UndoGpuOperation {
+    <#
+        Review P8 fix 2. Puts the GPU steering back to the state that the last FixGpu of this session folder found (gpu-found.json), exactly:
+        a value that was not there is removed, one that was there gets its old data. Only present functions that the file names, and only an
+        instance ID of the form PCI\VEN_xxxx&DEV_xxxx. Then every one is read back. It restarts no device: the old values act at the next start.
+    #>
+    [CmdletBinding()]
+    param()
+    $refusal = Get-ActionTuningPathRefusal -Dir $SessionDir
+    if (-not $SessionDir -or $refusal) {
+        $script:Errors.Add($(if ($refusal) { $refusal } else { 'Refused: UndoGpu needs the session folder of the Fix. Nothing was changed.' }))
+        $script:ExitCode = $script:Codes.Refused
+        return
+    }
+    $file = Join-Path -Path $SessionDir -ChildPath 'gpu-found.json'
+    $record = Read-SimRigJson -Path $file
+    if ($null -eq $record -or [string]$record.Schema -ne 'simrig.gpu-found/1') {
+        Write-ActionLog '[NOTE] no gpu-found.json of this session folder: nothing to put back'
+        return
+    }
+    $kg = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'known-good.psd1')
+    $vendor = [string]$kg['GpuSteering'].VendorId
+    # Assign, then wrap: Get-SimRigGpuAffinity returns the comma form.
+    $presentRead = Get-SimRigGpuAffinity -VendorId $vendor
+    $present = @($presentRead)
+    # Review P8 round 2, nit 2: every row is checked before the first write, so that a bad row cannot leave another half written.
+    $badRow = @(@($record.Row) | Where-Object {
+            $null -eq $_ -or ($null -ne $_.DevicePolicy -and [string]$_.DevicePolicy -notmatch '^\d{1,2}$') -or ($null -ne $_.Mask -and [string]$_.Mask -notmatch '^\d{1,19}$')
+        })
+    if ($badRow.Count -gt 0) {
+        $script:Errors.Add('Refused: gpu-found.json has a row with a DevicePolicy or a Mask that is not a number. Nothing was changed.')
+        $script:ExitCode = $script:Codes.Refused
+        return
+    }
+    $seq = 0
+    $readBack =[System.Collections.Generic.List[object]]::new()
+    foreach ($row in @($record.Row)) {
+        $seq++
+        $instance = [string]$row.InstanceId
+        $id = 'Gpu:{0}' -f $instance
+        $now = @($present | Where-Object { [string]$_.InstanceId -eq $instance })
+        if ($instance -notmatch '^PCI\\VEN_[0-9A-Fa-f]{4}&DEV_[0-9A-Fa-f]{4}[^\\]*\\[^\\]+$' -or $now.Count -eq 0) {
+            $script:Steps.Add([pscustomobject]@{ Seq = $seq; Id = $id; Op = 'UndoGpuAffinity'; Source = 'gpu-found'; Status = 'Skipped'; Message = 'not a present function of the vendor: not written' })
+            continue
+        }
+        $key = 'HKLM:\SYSTEM\CurrentControlSet\Enum\{0}\Device Parameters\Interrupt Management\Affinity Policy' -f $instance
+        $status = 'Failed'; $message = $null
+        try {
+            if ($null -eq $row.DevicePolicy) {
+                $a = Remove-SimRigRegistryValue -Path $key -Value 'DevicePolicy' -WhatIf:$script:IsWhatIf
+                $b = Remove-SimRigRegistryValue -Path $key -Value 'AssignmentSetOverride' -WhatIf:$script:IsWhatIf
+            }
+            else {
+                $a = Set-SimRigRegistryValue -Path $key -Value 'DevicePolicy' -Data ([int]$row.DevicePolicy) -RegType 'DWord' -CreateKey $true -WhatIf:$script:IsWhatIf
+                if ($null -eq $row.Mask) { $b = Remove-SimRigRegistryValue -Path $key -Value 'AssignmentSetOverride' -WhatIf:$script:IsWhatIf }
+                else {
+                    $maskBytes = [byte[]][BitConverter]::GetBytes([uint64][string]$row.Mask)
+                    $b = Set-SimRigRegistryValue -Path $key -Value 'AssignmentSetOverride' -Data $maskBytes -RegType 'Binary' -CreateKey $true -WhatIf:$script:IsWhatIf
+                }
+            }
+            $status = if ($a -eq 'WhatIf' -or $b -eq 'WhatIf') { 'WhatIf' } else { 'Done' }
+            $message = 'put back: DevicePolicy={0}, AssignmentSetOverride={1}' -f $(if ($null -eq $row.DevicePolicy) { 'none' } else { $row.DevicePolicy }), $(if ($null -eq $row.Mask) { 'none' } else { '0x{0:X}' -f [uint64][string]$row.Mask })
+        }
+        catch {
+            $message = ($_.Exception.Message -replace '\s+', ' ').Trim()
+            if ($message -match 'Access is denied|registry access is not allowed') { $status = 'Refused' }
+        }
+        Write-ActionLog ('[{0}] UndoGpuAffinity {1} {2}' -f $status.ToUpperInvariant(), $id, $message)
+        $script:Steps.Add([pscustomobject]@{ Seq = $seq; Id = $id; Op = 'UndoGpuAffinity'; Source = 'gpu-found'; Status = $status; Message = $message })
+    }
+    if ($script:IsWhatIf) { return }
+    $afterRead = Get-SimRigGpuAffinity -VendorId $vendor
+    $after = @($afterRead)
+    foreach ($row in @($record.Row)) {
+        $instance = [string]$row.InstanceId
+        $got = @($after | Where-Object { [string]$_.InstanceId -eq $instance })
+        if ($got.Count -eq 0) { continue }
+        $wantMask = if ($null -eq $row.Mask) { $null } else { [uint64][string]$row.Mask }
+        $samePolicy = ($null -eq $row.DevicePolicy -and $null -eq $got[0].DevicePolicy) -or ($null -ne $row.DevicePolicy -and $null -ne $got[0].DevicePolicy -and [int]$row.DevicePolicy -eq [int]$got[0].DevicePolicy)
+        $sameMask = ($null -eq $wantMask -and $null -eq $got[0].AssignmentSetOverride) -or ($null -ne $wantMask -and $null -ne $got[0].AssignmentSetOverride -and [uint64]$got[0].AssignmentSetOverride -eq $wantMask)
+        $readBack.Add([pscustomobject]@{ Id = 'Gpu:{0}' -f $instance; Field = 'AffinityPolicy'
+                Expected = ('DevicePolicy={0}, mask={1}' -f $row.DevicePolicy, $row.Mask); Actual = ('DevicePolicy={0}, mask={1}' -f $got[0].DevicePolicy, $got[0].AssignmentSetOverride); Match = ($samePolicy -and $sameMask) })
+    }
+    $script:ReadBack = @($readBack)
+    foreach ($r in $script:ReadBack) { Write-ActionLog ('{0} read-back {1}: expected {2}, found {3}' -f $(if ($r.Match) { '[OK]  ' } else { '[FAIL]' }), $r.Id, $r.Expected, $r.Actual) }
 }
 
 function Test-TuningBlocker {
@@ -1792,35 +2095,6 @@ function Invoke-UndoTuningOperation {
     }
 }
 
-function Resolve-XperfPath {
-    <#
-        Where xperf is on this machine, or $null. PATH first, then the known
-        install locations from the engine. On the rig it is NOT on the PATH and
-        NOT under Program Files (x86), which cost an evening to find out.
-    #>
-    [CmdletBinding()]
-    [OutputType([string])]
-    param()
-    $onPath = Get-Command -Name 'xperf' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($onPath) { return $onPath.Source }
-    # Assign, then wrap. Wrapping the call itself hands this loop ONE item that
-    # is the whole candidate array: Test-Path then returns an array of booleans,
-    # an array of more than one element is true in an if, and the function
-    # returns the array instead of a path. Caught by A-LINT-02 the moment it was
-    # written, which is the second time that guard has paid for itself today.
-    # Machine-wide locations only. A-LINT-07 (flag 4) forbids this elevated child
-    # reading a per-user value of its own, and it is right to: $env:USERPROFILE
-    # here is whoever typed the administrator credentials at the prompt, not the
-    # racer, so a UIforETW copy in the racer's Downloads would be invisible and
-    # an administrator's would be found instead. If the portable copy ever needs
-    # to be used, the unelevated console passes its path in.
-    $candidateList = Get-SimRigXperfCandidatePath -ProgramFiles $env:ProgramFiles -ProgramFilesX86 ${env:ProgramFiles(x86)}
-    foreach ($candidate in @($candidateList)) {
-        if (Test-Path -LiteralPath $candidate) { return $candidate }
-    }
-    return $null
-}
-
 function Test-KernelLoggerRunning {
     <#
         True when something already holds the NT Kernel Logger. Read-only: it
@@ -1904,7 +2178,8 @@ function Invoke-TraceStartOperation {
         $script:ExitCode = $script:Codes.Refused
         return
     }
-    $argument = Get-SimRigHardFaultCommand -Phase Start -EtlPath $etl
+    # Review P8 fix 6: -Reduced (the flags without FILE_IO) is passed by the rig test of beta.2; the console passes nothing.
+    $argument = Get-SimRigHardFaultCommand -Phase Start -EtlPath $etl -Reduced:$Reduced
     $code = Invoke-XperfStep -XperfPath $xperf -Argument $argument -Id 'TraceStart' -Seq 1
     if ($code -ne 0) {
         $script:ExitCode = $script:Codes.StepFailed
@@ -1957,7 +2232,17 @@ function Invoke-TraceStopOperation {
 
     # A failed stop is not fatal: the session may already be gone, and the file
     # on disk is what we came for.
-    [void](Invoke-XperfStep -XperfPath $xperf -Argument (Get-SimRigHardFaultCommand -Phase Stop) -Id 'TraceStop' -Seq 1)
+    # Review P6 round 2, fix 4c: the put back of the child may have stopped the logger already. Real xperf answers an error when no kernel
+    # logger runs. With no logger and the one trace file of the app there, the trace counts as stopped: the step is Skipped, not Failed,
+    # and the conversion and the reading go on.
+    $loggerWasRunning = if ($script:IsWhatIf) { $true } else { Test-KernelLoggerRunning -XperfPath $xperf }
+    $stopCode = Invoke-XperfStep -XperfPath $xperf -Argument (Get-SimRigHardFaultCommand -Phase Stop) -Id 'TraceStop' -Seq 1
+    if ($stopCode -ne 0 -and -not $loggerWasRunning -and $found.Count -eq 1) {
+        $stopStep = $script:Steps[$script:Steps.Count - 1]
+        $stopStep.Status = 'Skipped'
+        $stopStep.Message = 'no kernel logger was running and the trace file of the app is there: the trace was already stopped'
+        Write-ActionLog '[NOTE] the trace was already stopped (put back stopped it); the file is converted and read'
+    }
 
     if ($script:IsWhatIf) { return }
 
@@ -1997,6 +2282,12 @@ function Invoke-TraceStopOperation {
 
     $worst = if (@($report.ByProcess).Count -gt 0) { '{0} ({1})' -f $report.ByProcess[0].Process, $report.ByProcess[0].Faults } else { 'none' }
     Write-ActionLog ('[OK]   {0} hard fault(s), {1} byte(s); worst process: {2}' -f $report.TotalHardFaults, $report.TotalBytes, $worst)
+    # beta.2 item 5 (d): the report is made and it parsed, so the large .etl is not kept. A failed conversion or a report that did not
+    # parse kept it above (the function returned before this line).
+    if ((Get-SimRigTraceEtlAction -CsvMade (Test-Path -LiteralPath $csv) -ReportValid ([bool]$report.IsValid)) -eq 'Delete') {
+        try { [System.IO.File]::Delete($etl); Write-ActionLog ('[OK]   the trace file {0} is deleted: the report is made' -f $etl) }
+        catch { Write-ActionLog ('[WARN] the trace file {0} could not be deleted: {1}' -f $etl, $_.Exception.Message) }
+    }
     $script:Steps.Add([pscustomobject]@{
             Seq = 3; Id = 'TraceRead'; Op = 'Read'; Source = 'trace'; Status = 'Done'
             Message = ('{0} hard fault(s) across {1} process(es); worst: {2}' -f $report.TotalHardFaults, @($report.ByProcess).Count, $worst)
@@ -2179,7 +2470,16 @@ try {
         $script:Errors.Add($sessionRefusal)
         $script:ExitCode = $script:Codes.Refused
     }
-    elseif ($Operation -eq 'FixGpu' -and -not (Test-ActionTuningAllowed)) {
+    elseif ($BaselineSessionDir -and $Operation -ne 'Quiet') {
+        $script:Errors.Add('-BaselineSessionDir is for Quiet only.')
+        $script:ExitCode = $script:Codes.BadArgument
+    }
+    elseif ($BaselineSessionDir -and ($baselineRefusal = Get-ActionTuningPathRefusal -Dir $BaselineSessionDir)) {
+        # The baseline folder is checked like the session folder: inside the sessions folder, no link.
+        $script:Errors.Add($baselineRefusal)
+        $script:ExitCode = $script:Codes.Refused
+    }
+    elseif ($Operation -in @('FixGpu', 'UndoGpu') -and -not (Test-ActionTuningAllowed)) {
         # Before any data is loaded and before any write. GPU steering is for the rig only (amendment 9).
         $script:Errors.Add('Refused: This version does not change tuning settings on this PC.')
         $script:ExitCode = $script:Codes.Refused
@@ -2285,6 +2585,9 @@ try {
         }
         elseif ($Operation -eq 'FixGpu') {
             Invoke-FixGpuOperation -KnownGood $kg -Scope $GpuScope
+        }
+        elseif ($Operation -eq 'UndoGpu') {
+            Invoke-UndoGpuOperation
         }
         elseif ($Operation -eq 'ApplyTuning') {
             $onlyTuning = if ($OnlyId) { @($OnlyId -split '\|' | Where-Object { $_ }) } else { $null }

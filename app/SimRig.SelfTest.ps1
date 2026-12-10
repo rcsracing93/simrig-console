@@ -257,13 +257,17 @@ function Invoke-ActionsChild {
         [Parameter(Mandatory)] [string] $SessionDir,
         [string[]] $Only,
         [switch] $Force,
-        [switch] $WhatIfRun
+        [switch] $WhatIfRun,
+        # Review P8 fix 3: the scope that the console would pass with FixGpu (Get-GpuFixScope), so that the test runs the same step.
+        [AllowNull()] [string] $GpuScope,
+        # TraceStart only: the reduced flags (rig test of beta.2, review P8 fix 6).
+        [switch] $Reduced
     )
     $rid = [guid]::NewGuid().ToString()
     # -UserSid: G-12 again. Without it the child writes HKCU items into the hive
     # of whichever account is elevated, which on a machine where the racer is not
     # a local admin is the wrong profile entirely.
-    $argLine = Get-ActionArgument -ActionsScript (Join-Path $PSScriptRoot 'SimRig.Actions.ps1') -Operation $Operation -RequestId $rid -SessionDir $SessionDir -Only $Only -Force:$Force -WhatIfRun:$WhatIfRun -UserSid $script:RacerSid
+    $argLine = Get-ActionArgument -ActionsScript (Join-Path $PSScriptRoot 'SimRig.Actions.ps1') -Operation $Operation -RequestId $rid -SessionDir $SessionDir -Only $Only -Force:$Force -WhatIfRun:$WhatIfRun -UserSid $script:RacerSid -GpuScope $GpuScope -Reduced:$Reduced
     $splat = @{ FilePath = (Get-Process -Id $PID).Path; ArgumentList = $argLine; PassThru = $true; Wait = $true; WindowStyle = 'Hidden' }
     if (-not $WhatIfRun) { $splat['Verb'] = 'RunAs' }
     $proc = Start-Process @splat
@@ -507,6 +511,112 @@ function Copy-SelfTestReportToShare {
     return "Report copied to {0}. Tell Claude the self-test ran." -f $dest
 }
 
+# --------------------------------------------------------------------------
+# Restore fixtures (2026-11-08): the three ways a session can end that must not stop a race
+#
+# On 2026-11-08 an old unfinished session plus a crash in the report write left Rick with no way to
+# race. Each fixture below builds that situation from made-up data (no service, task or registry
+# value of this PC is read or changed), runs the SAME decision code the console runs, and grades one
+# thing: at the end, is there a way on to a race (Start, Race anyway, Re-check)?
+#
+#   a  ReportWriteThrows      a green restore, then the report write throws
+#   b  OneItemNotRestored     a red restore, one task back on that is not a protected item
+#   c  OldUnfinishedAtStart   the console starts and finds a session from two days ago
+# --------------------------------------------------------------------------
+
+function Get-SelfTestFixtureName {
+    <# The fixtures, in the order they run. #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param()
+    return @('ReportWriteThrows', 'OneItemNotRestored', 'OldUnfinishedAtStart')
+}
+
+function Build-SelfTestFixtureRow {
+    <# One item state in the shape of Get-SimRigItemState, from made-up values. #>
+    [CmdletBinding()]
+    param([string] $Id, [string] $Kind, $Enabled, [string] $StartType)
+    return [pscustomobject]@{ Id = $Id; Kind = $Kind; Exists = $true; StartType = $StartType; State = $null; Enabled = $Enabled; TaskState = $null
+        KeyExists = $null; ValueExists = $null; Data = $null; RealtimeOn = $null; Running = $null }
+}
+
+function Get-SelfTestFixtureVerdict {
+    <#
+        A verdict made by the real Get-HealthyVerdict from made-up rows: one service and two tasks that are
+        all back at their snapshot values, and with -OneNotRestored one of the tasks is on when the snapshot
+        says off. Nothing is read from this PC.
+    #>
+    [CmdletBinding()]
+    param([switch] $OneNotRestored)
+
+    $list = @{ Schema = 'simrig.quiet-list/1'; Items = @(
+            @{ Kind = 'Service'; Name = 'FixtureService'; Order = 1; Action = 'Disable'; Reason = 'fixture'; Evidence = 'fixture' }
+            @{ Kind = 'Task'; Path = '\Fixture\'; Name = 'TaskA'; Order = 2; Action = 'Disable'; Reason = 'fixture'; Evidence = 'fixture' }
+            @{ Kind = 'Task'; Path = '\Fixture\'; Name = 'TaskB'; Order = 3; Action = 'Disable'; Reason = 'fixture'; Evidence = 'fixture' }) }
+    $items = ConvertTo-QuietItem -Data $list
+    $snapshot = [pscustomobject]@{ Items = @(
+            (Build-SelfTestFixtureRow -Id 'Service:FixtureService' -Kind 'Service' -StartType 'Manual'),
+            (Build-SelfTestFixtureRow -Id 'Task:\Fixture\TaskA' -Kind 'Task' -Enabled $false),
+            (Build-SelfTestFixtureRow -Id 'Task:\Fixture\TaskB' -Kind 'Task' -Enabled $false)) }
+    $current = @(
+        (Build-SelfTestFixtureRow -Id 'Service:FixtureService' -Kind 'Service' -StartType 'Manual'),
+        (Build-SelfTestFixtureRow -Id 'Task:\Fixture\TaskA' -Kind 'Task' -Enabled $false),
+        (Build-SelfTestFixtureRow -Id 'Task:\Fixture\TaskB' -Kind 'Task' -Enabled ([bool]$OneNotRestored)))
+    return (Get-HealthyVerdict -QuietItem $items -Snapshot $snapshot -Current $current -Backblaze @{ BeforeLastBackup = $null; AfterLastBackup = $null } `
+            -KnownGood @{ Backblaze = @{ WarnIfLastBackupOlderThanHours = 48 }; Services = @{}; Tasks = @{} } -Now (Get-Date))
+}
+
+function Invoke-SelfTestRestoreFixture {
+    <#
+        .SYNOPSIS
+        Runs one restore fixture and grades it: Pass when the end state still lets the person race.
+        Returns Name, Pass, RaceEnabled, FinalMode, Detail. Never throws: a fixture that cannot run is a FAIL
+        with the reason.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [ValidateSet('ReportWriteThrows', 'OneItemNotRestored', 'OldUnfinishedAtStart')] [string] $Name)
+
+    try {
+        switch ($Name) {
+            'ReportWriteThrows' {
+                $verdict = Get-SelfTestFixtureVerdict
+                $shown = [System.Collections.Generic.List[string]]::new()
+                $follow = Invoke-RestoreFollowUp -Verdict $verdict -Step @(
+                    [pscustomobject]@{ Stage = 'restore screen'; Action = { $shown.Add('screen') } }
+                    [pscustomobject]@{ Stage = 'session report'; Action = { throw 'Cannot process argument transformation on parameter ''Time''. Cannot convert null to type "System.DateTime".' } })
+                $mode = $follow.Mode
+                $way = @(Get-ButtonSetRaceWay -Mode $mode)
+                $pass = ($verdict.Green -and $mode -eq 'Restored' -and @($follow.Warning).Count -eq 1 -and $shown.Count -eq 1 -and $way.Count -gt 0)
+                $detail = 'verdict green, report write threw -> {0} warning, mode {1}, ways on: {2}' -f @($follow.Warning).Count, $mode, ($way -join ', ')
+            }
+            'OneItemNotRestored' {
+                $verdict = Get-SelfTestFixtureVerdict -OneNotRestored
+                $follow = Invoke-RestoreFollowUp -Verdict $verdict -Step @([pscustomobject]@{ Stage = 'restore screen'; Action = { $null = 1 } })
+                $mode = $follow.Mode
+                $way = @(Get-ButtonSetRaceWay -Mode $mode)
+                $pass = (-not $verdict.Green -and $mode -eq 'RestoredRed' -and ($way -contains 'BtnRaceAnyway'))
+                $detail = 'verdict red ({0}), mode {1}, ways on: {2}' -f $verdict.Line, $mode, ($way -join ', ')
+            }
+            'OldUnfinishedAtStart' {
+                $marker = [pscustomobject]@{ SessionId = '2026-11-06_1853'; SessionDir = 'C:\Fixture\sessions\2026-11-06_1853'; QuietAt = '2026-11-06T18:54:08-05:00' }
+                $start = Get-SimRigUnfinishedStartup -Marker $marker
+                $bad = Get-SimRigUnfinishedStartup -Marker ([pscustomobject]@{ SessionId = 'x'; SessionDir = 'C:\x'; QuietAt = 'not a time' })
+                # The report of an old session must write with the start time known and with it unknown.
+                $known = Get-SimRigReportTiming -SessionStart $start.SessionStart -Now (Get-Date)
+                $unknown = Get-SimRigReportTiming -SessionStart $bad.SessionStart -Now (Get-Date)
+                $mode = $start.Mode
+                $way = @(Get-ButtonSetRaceWay -Mode $mode)
+                $pass = ($null -ne $start.SessionStart -and $known.StartKnown -and -not $unknown.StartKnown -and $null -eq $unknown.WallSeconds -and $mode -eq 'RestoredRed' -and ($way -contains 'BtnRaceAnyway'))
+                $detail = 'old session found at start, mode {0}, start time {1}, ways on: {2}' -f $mode, $(if ($start.SessionStart) { 'read from the marker' } else { 'NOT read' }), ($way -join ', ')
+            }
+        }
+        return [pscustomobject]@{ Name = $Name; Pass = [bool]$pass; RaceEnabled = ($way.Count -gt 0); FinalMode = $mode; Detail = $detail }
+    }
+    catch {
+        return [pscustomobject]@{ Name = $Name; Pass = $false; RaceEnabled = $false; FinalMode = $null; Detail = ('the fixture could not run: ' + $_.Exception.Message) }
+    }
+}
+
 if ($DefineOnly) { return }
 
 # --------------------------------------------------------------------------
@@ -705,6 +815,17 @@ $steeringVerdict = Get-SimRigSteeringHistoryVerdict -Record $steeringRows
 Add-SelfTestResult -Name 'GPU steering across boots (evidence, not a test)' -Status $(
     if ($steeringVerdict.Verdict -eq 'NotEnough') { 'SKIP' } else { 'NOTE' }
 ) -Detail $steeringVerdict.Line
+
+# The restore fixtures (2026-11-08). They read nothing of this PC, so they run whatever state it is in,
+# before the checks that skip when a session is quiet. Their rows are in selftest.json and selftest.txt like
+# every other row, and the whole report folder is copied to the share below; restore-fixtures.json keeps
+# the detail of each one.
+$fixtureResult = @(foreach ($fixtureName in (Get-SelfTestFixtureName)) { Invoke-SelfTestRestoreFixture -Name $fixtureName })
+foreach ($f in $fixtureResult) {
+    Add-SelfTestResult -Name ('Restore fixture {0}: Race or Start is enabled at the end' -f $f.Name) -Status $(if ($f.Pass) { 'PASS' } else { 'FAIL' }) -Detail $f.Detail
+}
+try { [System.IO.File]::WriteAllText((Join-Path $outDir 'restore-fixtures.json'), ($fixtureResult | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false)) }
+catch { Add-SelfTestResult -Name 'Restore fixtures written to the report folder' -Status WARN -Detail $_.Exception.Message }
 
 $marker = Test-Path -LiteralPath $paths.ActiveMarker
 $racing = [bool](Get-Process -Name 'iRacingSim64DX11' -ErrorAction SilentlyContinue)

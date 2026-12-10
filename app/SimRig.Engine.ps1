@@ -160,6 +160,17 @@ function Test-QuietListData {
             $errors.Add("$label`: Absent is only valid for Kind 'Registry'")
         }
 
+        # Protected (2026-11-08): Windows refuses to change the item at quiet time. A flag of a service or a
+        # task only: those are what Windows protects, and the known-good default it is graded against exists
+        # for them only.
+        if ($raw.ContainsKey('Protected')) {
+            if ($raw['Protected'] -isnot [bool]) {
+                $errors.Add("$label`: Protected must be `$true or `$false")
+            } elseif ($raw['Protected'] -and $kind -notin @('Service', 'Task')) {
+                $errors.Add("$label`: Protected is only valid for Kind 'Service' or 'Task'")
+            }
+        }
+
         try {
             $id = Get-QuietItemId -Item $raw
             if ($seenIds.ContainsKey($id)) {
@@ -225,6 +236,9 @@ function ConvertTo-QuietItem {
             # and the conversion discarded it, so every one of them was inert in
             # the real Quiet action - see Select-QuietItemForMachine.
             AppliesTo = $(if ($raw.Contains('AppliesTo')) { $raw['AppliesTo'] } else { $null })
+            # Windows refuses the change at quiet time; the verdict accepts the Windows default as well as
+            # the snapshot value (Get-HealthyVerdict). Absent means $false.
+            Protected = ($raw.ContainsKey('Protected') -and $raw['Protected'] -eq $true)
         }
     }
 
@@ -484,6 +498,9 @@ function Get-SimRigPath {
     # Step 6: the copy of UNDO-BY-HAND.txt beside the marker, so that text 52 is true also when the
     # marker cannot be read (the Cowork note of 2026-10-04, point 1).
     $tuningUndoByHand = "$logs\UNDO-BY-HAND.txt"
+    # The race watch of the console rewrites this file every tick while it runs. The deadman task reads its
+    # time: a live console means a live race (Get-SimRigDeadmanSkipReason).
+    $watchHeartbeat = "$logs\watch-heartbeat.json"
 
     [pscustomobject]@{
         Root              = $root
@@ -497,6 +514,7 @@ function Get-SimRigPath {
         SteeringHistory   = $steeringHistory
         TuningMarker      = $tuningMarker
         TuningUndoByHand  = $tuningUndoByHand
+        WatchHeartbeat    = $watchHeartbeat
     }
 }
 
@@ -1257,6 +1275,20 @@ function Get-SimRigTuningSupport {
     return [pscustomobject]@{ State = 'Supported'; Reason = $null }
 }
 
+function Test-SimRigTuningNotOffered {
+    <#
+        .SYNOPSIS
+        True when the console log must say that this version does not change tuning settings on this
+        PC: the tuning state is neither Rig nor Supported (beta.2 item 4; before, the line was written on
+        every PC that is not the rig, also on a supported PC where Apply tuning is offered). Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowNull()] $Support)
+    $state = [string](Get-KnownGoodField -Entry $Support -Name 'State')
+    return (@('Rig', 'Supported') -notcontains $state)
+}
+
 function Test-SelfSwitchStartType {
     <#
         True when known-good Services[Name].SelfSwitches lists both start types:
@@ -1273,6 +1305,15 @@ function Test-SelfSwitchStartType {
     return (($set -contains $Expected) -and ($set -contains $Actual))
 }
 
+function Get-SimRigRowText {
+    <# One text of a table that the caller passes in (the engine does not load the strings file). A key that is missing shows as the key, so a missing text is seen. Pure. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowNull()] [hashtable] $Table, [Parameter(Mandatory)] [string] $Key)
+    if ($null -ne $Table -and $Table.ContainsKey($Key)) { return [string]$Table[$Key] }
+    return $Key
+}
+
 function Get-PreflightCheck {
     [CmdletBinding()]
     param(
@@ -1286,8 +1327,15 @@ function Get-PreflightCheck {
         # Push 2 of the unit tune, step 3. Supported or NotSupported (Get-SimRigTuningSupport):
         # the tuning rows of a PC that is not the rig, with texts 41 to 45 of
         # PUSH2-TEXTS-FOR-RICK-2026-10-03.md. $null and Rig: each row as before.
-        [AllowNull()] [string] $TuningState = $null
+        [AllowNull()] [string] $TuningState = $null,
+        # beta.2 item 13: the plain fix line of the Ollama row. The caller takes it from SimRig.Strings.ps1 (the engine
+        # does not load the strings file); empty gives the row no fix line.
+        [AllowNull()] [AllowEmptyString()] [string] $OllamaFixText = '',
+        # beta.2 review P3 fix 2: the texts of the rows added in beta.2, from Get-SimRigPreflightText. A key that is
+        # missing shows as the key itself, so a missing text is seen and not blank.
+        [AllowNull()] [hashtable] $PreflightText = $null
     )
+
 
     $rows = [System.Collections.Generic.List[object]]::new()
     $items = @($QuietItem)
@@ -1504,6 +1552,10 @@ function Get-PreflightCheck {
         if (-not $state -or -not $state.Exists) {
             $rows.Add((Build-PreflightRow -Name "Task: $uri" -Expected $expected -Found $null `
                         -Verdict 'Info' -Source 'Task Scheduler' -Detail 'not installed'))
+        } elseif ($null -eq $state.Enabled -and $null -ne $state.PSObject.Properties['ReadError']) {
+            # beta.2 item 9c: the task is registered, but this (unelevated) read cannot see its state.
+            $rows.Add((Build-PreflightRow -Name "Task: $uri" -Expected $expected -Found $null `
+                        -Verdict 'Info' -Source 'Task Scheduler' -Detail (Get-SimRigRowText -Table $PreflightText -Key 'TaskProtected')))
         } else {
             $managed = [bool](Get-KnownGoodField -Entry $taskEntry -Name 'WindowsManaged')
             $verdict = if ($state.Enabled -eq $expected) { 'Pass' } elseif ($managed) { 'Info' } else { 'Fail' }
@@ -1598,13 +1650,51 @@ function Get-PreflightCheck {
                 -Verdict 'Info' -Source 'process list'))
 
     # --- Defender real-time (expected ON before the quiet) -----------------------
+    # beta.2 item 9a: the read is Get-MpPreference (SimRig.Probe.ps1), so the Source says that, and a
+    # failed read puts its error text in the Detail.
     if ($null -eq $Fact.Defender) {
         $rows.Add((Build-PreflightRow -Name 'Defender real-time monitoring' -Expected $true -Found $null `
-                    -Verdict 'Fail' -Source 'Get-MpComputerStatus' -Detail 'not readable'))
+                    -Verdict 'Fail' -Source 'Get-MpPreference' -Detail 'not readable'))
     } else {
-        $verdict = if ($Fact.Defender.RealtimeOn) { 'Pass' } else { 'Fail' }
-        $rows.Add((Build-PreflightRow -Name 'Defender real-time monitoring' -Expected $true -Found $Fact.Defender.RealtimeOn `
-                    -Verdict $verdict -Source 'Get-MpComputerStatus'))
+        $readErrorProp = $Fact.Defender.PSObject.Properties['ReadError']
+        $readError = if ($null -ne $readErrorProp) { [string]$readErrorProp.Value } else { '' }
+        if ($null -eq $Fact.Defender.RealtimeOn) {
+            $detail = if ($readError) { (Get-SimRigRowText -Table $PreflightText -Key 'DefenderNotReadable') -f $readError } else { 'not readable' }
+            $rows.Add((Build-PreflightRow -Name 'Defender real-time monitoring' -Expected $true -Found $null `
+                        -Verdict 'Fail' -Source 'Get-MpPreference' -Detail $detail))
+        } else {
+            $verdict = if ($Fact.Defender.RealtimeOn) { 'Pass' } else { 'Fail' }
+            $rows.Add((Build-PreflightRow -Name 'Defender real-time monitoring' -Expected $true -Found $Fact.Defender.RealtimeOn `
+                        -Verdict $verdict -Source 'Get-MpPreference'))
+        }
+    }
+
+    # --- Ollama (beta.2 item 13): a model in GPU memory is not race-ready ---------------
+    # The fact is absent on a run that did not read it (old facts, the golden fixtures): then there is no row.
+    $ollama = if ($Fact.ContainsKey('Ollama')) { $Fact['Ollama'] } else { $null }
+    if ($null -ne $ollama) {
+        $oState = [string](Get-KnownGoodField -Entry $ollama -Name 'State')
+        $oModel = @(Get-KnownGoodField -Entry $ollama -Name 'Model' | Where-Object { $_ })
+        $oName = Get-SimRigRowText -Table $PreflightText -Key 'OllamaName'
+        $oExpected = 'none'
+        switch ($oState) {
+            'ModelInGpu' {
+                $rows.Add((Build-PreflightRow -Name $oName -Expected $oExpected -Found ($oModel -join ', ') `
+                            -Verdict 'Fail' -Source 'Ollama API /api/ps' -Detail $OllamaFixText))
+            }
+            'Idle' {
+                $rows.Add((Build-PreflightRow -Name $oName -Expected $oExpected -Found (Get-SimRigRowText -Table $PreflightText -Key 'OllamaIdle') `
+                            -Verdict 'Pass' -Source 'Ollama API /api/ps'))
+            }
+            'NotRunning' {
+                $rows.Add((Build-PreflightRow -Name $oName -Expected $oExpected -Found (Get-SimRigRowText -Table $PreflightText -Key 'OllamaNotRunning') `
+                            -Verdict 'Pass' -Source 'process list'))
+            }
+            default {
+                $rows.Add((Build-PreflightRow -Name $oName -Expected $oExpected -Found $null `
+                            -Verdict 'Info' -Source 'Ollama API /api/ps' -Detail (Get-SimRigRowText -Table $PreflightText -Key 'OllamaUnreadable')))
+            }
+        }
     }
 
     # --- manual entries (never Pass) ---------------------------------------------
@@ -3685,7 +3775,10 @@ function Build-Snapshot {
         [Parameter(Mandatory)] [object[]] $QuietItem,
         [Parameter(Mandatory)] [object[]] $State,
         [Parameter(Mandatory)] [datetime] $TakenAt,
-        [Parameter(Mandatory)] [string] $SessionId
+        [Parameter(Mandatory)] [string] $SessionId,
+        # beta.2 item 1: the TaskScheduler/Operational log before the quiet. $null (not read) leaves the key out,
+        # so Restore leaves the log alone, as for a snapshot written before beta.2.
+        [AllowNull()] [object] $TaskLogEnabled = $null
     )
 
     $stateById = @{}
@@ -3705,11 +3798,154 @@ function Build-Snapshot {
         }
     }
 
-    return [ordered]@{
+    $doc = [ordered]@{
         Schema    = 'simrig.snapshot/1'
         SessionId = $SessionId
         TakenAt   = Format-SimRigTime -Time $TakenAt
-        Items     = @($items)
+    }
+    if ($null -ne $TaskLogEnabled) { $doc['TaskLogEnabled'] = [bool]$TaskLogEnabled }
+    $doc['Items'] = @($items)
+    return $doc
+}
+
+function ConvertTo-SimRigOllamaFact {
+    <#
+        .SYNOPSIS
+        The Ollama fact of the preflight (beta.2 item 13), from what the probe saw. Pure.
+
+        .DESCRIPTION
+        State: NotRunning (no Ollama process), Idle (it runs, no model in GPU memory), ModelInGpu (a model has
+        video memory, so a race would share the GPU with it), Unreadable (it runs and its API did not answer).
+        -Model is the list that /api/ps gave: each has name and size_vram (bytes). A model with size_vram of 0
+        runs on the CPU and does not take GPU memory, so it does not count. A null list with -ApiRead $true is
+        an empty answer.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([bool] $ProcessRunning, [bool] $ApiRead, [AllowNull()] [object[]] $Model)
+    if (-not $ProcessRunning) { return [pscustomobject]@{ State = 'NotRunning'; Model = @(); VramMB = 0 } }
+    if (-not $ApiRead) { return [pscustomobject]@{ State = 'Unreadable'; Model = @(); VramMB = 0 } }
+    $inGpu = @(@($Model) | Where-Object { $null -ne $_ -and [double](Get-KnownGoodField -Entry $_ -Name 'size_vram') -gt 0 })
+    if ($inGpu.Count -eq 0) { return [pscustomobject]@{ State = 'Idle'; Model = @(); VramMB = 0 } }
+    $names = @($inGpu | ForEach-Object {
+            $n = [string](Get-KnownGoodField -Entry $_ -Name 'name')
+            if ([string]::IsNullOrWhiteSpace($n)) { $n = [string](Get-KnownGoodField -Entry $_ -Name 'model') }
+            if ([string]::IsNullOrWhiteSpace($n)) { 'a model' } else { $n }
+        })
+    $bytes = 0.0
+    foreach ($m in $inGpu) { $bytes += [double](Get-KnownGoodField -Entry $m -Name 'size_vram') }
+    return [pscustomobject]@{ State = 'ModelInGpu'; Model = $names; VramMB = [int][Math]::Round($bytes / 1MB) }
+}
+
+function Get-TaskLogRestoreStep {
+    <#
+        .SYNOPSIS
+        The restore step for the TaskScheduler/Operational log (beta.2 item 1), or $null. A step only
+        when the snapshot saved the state (TaskLogEnabled true or false) and the log is known to be in
+        the other state now. A snapshot without the field, or a log that cannot be read now, gives no
+        step: Restore never writes a value that is not in a snapshot. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([object])]
+    param([AllowNull()] $Snapshot, [AllowNull()] [object] $CurrentEnabled)
+    if ($null -eq $Snapshot -or $null -eq $CurrentEnabled) { return $null }
+    $saved = Get-KnownGoodField -Entry $Snapshot -Name 'TaskLogEnabled'
+    if ($saved -isnot [bool]) { return $null }
+    if ([bool]$CurrentEnabled -eq $saved) { return $null }
+    return [pscustomobject]@{ Seq = 0; Id = 'TaskLog'; Op = 'SetTaskLog'; Arg = @{ Enabled = $saved }; Source = 'restore' }
+}
+
+function Merge-BaselineSnapshot {
+    <#
+        .SYNOPSIS
+        "Race anyway": the snapshot of a new session that starts on top of an unfinished one. Every
+        item that the old snapshot covers takes the OLD snapshot value; every other item keeps the
+        value that was read now.
+
+        .DESCRIPTION
+        The unfinished session left Windows partly quiet. A snapshot of that state would record the
+        quiet values as normal, and the restore of the new session would then "restore" Windows to
+        the quiet state for good. So the old snapshot, which holds the real prior state, is the
+        baseline: restoring the new session puts back what the old one would have.
+
+        Restore never writes a value that is not in a snapshot (Rick's rule), and this keeps it true:
+        each value in the merged snapshot is either one the old snapshot held or one just read.
+
+        An inherited row has InheritedFrom = the old session id, so the file says where it came
+        from. The snapshot gets PriorSessionId for the same reason. Baseline items that this
+        quiet list does not have (the machine filter changed between the sessions) are returned in
+        BaselineOnly: the caller logs them, because the new restore will not touch them.
+
+        Pure. Does not change its inputs.
+
+        .OUTPUTS
+        [pscustomobject] Snapshot (the merged document), Inherited, FromNow, BaselineOnly (item ids).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Snapshot,
+        [AllowNull()] $Baseline,
+        [Parameter(Mandatory)] [string] $BaselineSessionId
+    )
+
+    $baseById = @{}
+    foreach ($b in @(Get-KnownGoodField -Entry $Baseline -Name 'Items')) {
+        if ($null -ne $b) { $baseById[[string]$b.Id] = $b }
+    }
+    $inherited = [System.Collections.Generic.List[string]]::new()
+    $fromNow = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $items = foreach ($row in @($Snapshot.Items)) {
+        $id = [string]$row.Id
+        [void]$seen.Add($id)
+        if ($baseById.ContainsKey($id)) {
+            $copy = $baseById[$id].PSObject.Copy()
+            $copy | Add-Member -NotePropertyName InheritedFrom -NotePropertyValue $BaselineSessionId -Force
+            $inherited.Add($id)
+            $copy
+        }
+        else {
+            $fromNow.Add($id)
+            $row
+        }
+    }
+    $merged = [ordered]@{}
+    foreach ($k in $Snapshot.Keys) { if ($k -ne 'Items') { $merged[$k] = $Snapshot[$k] } }
+    $merged['PriorSessionId'] = $BaselineSessionId
+    # beta.2 item 1: the task log state of the old snapshot is the real prior state too. The old session's quiet
+    # turned the log on, so the state read now says nothing about before.
+    $baseTaskLog = Get-KnownGoodField -Entry $Baseline -Name 'TaskLogEnabled'
+    if ($baseTaskLog -is [bool]) { $merged['TaskLogEnabled'] = $baseTaskLog }
+    elseif ($merged.Contains('TaskLogEnabled')) { $merged.Remove('TaskLogEnabled') }
+    $merged['Items'] = @($items)
+    return [pscustomobject]@{
+        Snapshot     = $merged
+        Inherited    = $inherited.ToArray()
+        FromNow      = $fromNow.ToArray()
+        BaselineOnly = @($baseById.Keys | Where-Object { -not $seen.Contains([string]$_) } | Sort-Object)
+    }
+}
+
+function Build-AbandonedRecord {
+    <# The content of abandoned.json: what is true of the old session when a new one replaces its marker. Pure. #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $SessionId, [Parameter(Mandatory)] [string] $SupersededBy, [Parameter(Mandatory)] [string] $SnapshotPath,
+        [AllowEmptyCollection()] [object[]] $Unrestored, [Parameter(Mandatory)] [datetime] $At
+    )
+    return [ordered]@{
+        Schema                = 'simrig.abandoned/1'
+        State                 = 'abandoned - restore partial'
+        SessionId             = $SessionId
+        AbandonedAt           = Format-SimRigTime -Time $At
+        SupersededBySessionId = $SupersededBy
+        SnapshotPath          = $SnapshotPath
+        SnapshotKept          = $true
+        DeadmanKept           = $true
+        UnrestoredKnown       = $true
+        Unrestored            = @($Unrestored | Where-Object { $null -ne $_ } | ForEach-Object {
+                [ordered]@{ Id = [string]$_.Id; Field = [string]$_.Field; SnapshotValue = $_.Expected; ValueNow = $_.Actual }
+            })
     }
 }
 
@@ -4073,12 +4309,15 @@ function Compare-ItemState {
         Per item and field, Expected vs Actual. Only compares fields that
         are non-null on the Expected side. Items missing on both sides
         (Exists $false) count as matching.
+
+        RIG-RESULT-P8 (2026-12-01) blocker 2: an empty list is a real answer. A Quiet where Windows refuses every item
+        removes all of them from Expected, and an empty Expected has nothing to compare: no rows, no error.
     #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)] [object[]] $QuietItem,
-        [Parameter(Mandatory)] [object[]] $Expected,
-        [Parameter(Mandatory)] [object[]] $Actual
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $QuietItem,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Expected,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Actual
     )
 
     $orderById = @{}
@@ -4451,6 +4690,54 @@ function Test-SimRigVerdictItemRefused {
     return (($Item.PSObject.Properties.Match('Refused').Count -gt 0) -and [bool]$Item.Refused)
 }
 
+function Get-SimRigProtectedDefault {
+    <#
+        .SYNOPSIS
+        The value Windows itself gives a protected item, from known-good.psd1: StartType (a list,
+        with AlsoAccept) for a service, Enabled for a task. $null when known-good has no entry.
+
+        .DESCRIPTION
+        known-good.psd1 holds the ENABLED state of the repaired rig (flag 5): for a task Enabled = $true,
+        for a service its normal start type. A protected item is one Windows will not let an
+        administrator change, and that Windows changes by itself, so "at its default" is the state to
+        expect there as well as "at the snapshot value". Pure.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $QuietItem, [AllowNull()] $KnownGood)
+
+    $kind = [string](Get-KnownGoodField -Entry $QuietItem -Name 'Kind')
+    if ($kind -eq 'Service') {
+        $entry = Get-KnownGoodField -Entry (Get-KnownGoodField -Entry $KnownGood -Name 'Services') -Name ([string](Get-KnownGoodField -Entry $QuietItem -Name 'Name'))
+        $start = Get-KnownGoodField -Entry $entry -Name 'StartType'
+        if ($null -eq $start) { return $null }
+        return [pscustomobject]@{ StartType = @(@([string]$start) + @(Get-KnownGoodField -Entry $entry -Name 'AlsoAccept' | Where-Object { $_ } | ForEach-Object { [string]$_ })); Enabled = $null }
+    }
+    if ($kind -eq 'Task') {
+        $uri = [string](Get-KnownGoodField -Entry $QuietItem -Name 'Uri')
+        if ([string]::IsNullOrEmpty($uri)) { $uri = '{0}{1}' -f (Get-KnownGoodField -Entry $QuietItem -Name 'Path'), (Get-KnownGoodField -Entry $QuietItem -Name 'Name') }
+        $entry = Get-KnownGoodField -Entry (Get-KnownGoodField -Entry $KnownGood -Name 'Tasks') -Name $uri
+        $enabled = Get-KnownGoodField -Entry $entry -Name 'Enabled'
+        if ($enabled -isnot [bool]) { return $null }
+        return [pscustomobject]@{ StartType = $null; Enabled = $enabled }
+    }
+    return $null
+}
+
+function Test-SimRigVerdictItemProtected {
+    <#
+        .SYNOPSIS
+        True when a verdict item passed only because a protected item reads at the Windows default
+        ("Protected by Windows - expected"). The field is on such an item only, so a reader asks here,
+        as for Refused (Test-SimRigVerdictItemRefused). Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowNull()] [object] $Item)
+    if ($null -eq $Item) { return $false }
+    if ($Item -is [System.Collections.IDictionary]) { return ($Item.Contains('ProtectedByWindows') -and [bool]$Item['ProtectedByWindows']) }
+    return (($Item.PSObject.Properties.Match('ProtectedByWindows').Count -gt 0) -and [bool]$Item.ProtectedByWindows)
+}
+
 function Get-HealthyVerdict {
     <#
         .SYNOPSIS
@@ -4577,6 +4864,24 @@ function Get-HealthyVerdict {
             }
         }
 
+        # Protected item (2026-11-08). Windows refuses to let an administrator change it and changes it by
+        # itself (UpdateOrchestrator\Schedule Work was Enabled=True at restore, snapshot False, on the rig).
+        # It passes at the snapshot value (above) or at the Windows default of known-good. At the default only,
+        # the row says so (ProtectedByWindows) and the verdict stays green. Restore still wrote the snapshot
+        # value, and nothing else: this only decides how the read-back is judged. A service is judged by its
+        # start type; its state moves by itself.
+        $atDefault = $false
+        if (-not $pass -and $null -ne $snap -and $snap.Exists -ne $false -and [bool](Get-KnownGoodField -Entry $qi -Name 'Protected')) {
+            $def = Get-SimRigProtectedDefault -QuietItem $qi -KnownGood $KnownGood
+            if ($null -ne $cur -and $null -ne $def) {
+                $atDefault = switch ($qi.Kind) {
+                    'Service' { @($def.StartType) -contains [string]$cur.StartType }
+                    'Task' { $cur.Enabled -eq $def.Enabled }
+                    default { $false }
+                }
+            }
+            if ($atDefault) { $pass = $true; $message = $null }
+        }
         # RF-1. Not a pass, and the quiet record says that Windows refused the change
         # and the app changed nothing on the item: the third state.
         # The field Refused is on a refused item only. An item that is a pass or a
@@ -4589,18 +4894,24 @@ function Get-HealthyVerdict {
         $isRefused = (-not $pass) -and ($null -ne $snap) -and ($refusedIds -contains [string]$qi.Id)
         $row = [pscustomobject]@{ Id = $qi.Id; Pass = $pass; Expected = $expectedText; Found = $foundText; Message = $message }
         if ($isRefused) { $row | Add-Member -NotePropertyName Refused -NotePropertyValue $true }
+        if ($atDefault) { $row | Add-Member -NotePropertyName ProtectedByWindows -NotePropertyValue $true }
         $row
     }
 
     $items = @($items)
     $total = $items.Count
-    $passCount = @($items | Where-Object { $_.Pass }).Count
+    $protectedItems = @($items | Where-Object { Test-SimRigVerdictItemProtected -Item $_ })
+    # An item that passed at the Windows default does not match the snapshot, so it is not in this count.
+    $passCount = @($items | Where-Object { $_.Pass }).Count - $protectedItems.Count
     $refused = @($items | Where-Object { Test-SimRigVerdictItemRefused -Item $_ })
     $failed = @($items | Where-Object { -not $_.Pass -and -not (Test-SimRigVerdictItemRefused -Item $_) })
     $green = ($failed.Count -eq 0)
 
     if ($green) {
         $line = 'Windows healthy - {0} of {1} items match the snapshot' -f $passCount, $total
+        if ($protectedItems.Count -gt 0) {
+            $line = '{0}. {1} protected by Windows - expected: at the Windows default, not the snapshot value' -f $line, $protectedItems.Count
+        }
     } else {
         $names = ($failed | ForEach-Object { $_.Message }) -join ', '
         $line = 'NOT healthy - {0} items: {1}' -f $failed.Count, $names
@@ -4819,7 +5130,7 @@ function Get-ActionOperation {
     [CmdletBinding()]
     [OutputType([string[]])]
     param()
-    return , @('Quiet', 'Restore', 'Undo', 'Fix', 'Deadman', 'SelfTest', 'FixGpu', 'ApplyTuning', 'UndoTuning')
+    return , @('Quiet', 'Restore', 'Undo', 'Fix', 'Deadman', 'SelfTest', 'FixGpu', 'UndoGpu', 'ApplyTuning', 'UndoTuning', 'TraceStart', 'TraceStop')
 }
 
 function Get-ActionResultPath {
@@ -5007,10 +5318,15 @@ function Get-ActionArgument {
         # Flag 7: which GPU functions a steering Fix may write. Passed only when the
         # profile asks for more than the Display default, so the absence of the
         # argument is the safe case.
-        [AllowNull()] [string] $GpuScope
+        [AllowNull()] [string] $GpuScope,
+        # Quiet only, "Race anyway": the folder of the unfinished session whose snapshot is the baseline
+        # of the new one. The child checks it again against the session marker; this is not trusted.
+        [AllowNull()] [string] $BaselineSessionDir,
+        # TraceStart only: the reduced flags (rig test of beta.2).
+        [switch] $Reduced
     )
     if ((Get-ActionOperation) -notcontains $Operation) { throw "Unknown operation '$Operation'" }
-    foreach ($v in @($ActionsScript, $SessionDir) + @($Only)) {
+    foreach ($v in @($ActionsScript, $SessionDir, $BaselineSessionDir) + @($Only)) {
         if ($null -ne $v -and $v.Contains('"')) { throw "Argument contains a double quote: $v" }
     }
     $parts = [System.Collections.Generic.List[string]]::new()
@@ -5035,6 +5351,14 @@ function Get-ActionArgument {
     if ($GpuScope) {
         if ($GpuScope -notin @('Display', 'All')) { throw "Unknown GPU scope '$GpuScope'" }
         $parts.Add(('-GpuScope {0}' -f $GpuScope))
+    }
+    if ($Reduced) {
+        if ($Operation -ne 'TraceStart') { throw 'The reduced flags are for TraceStart only' }
+        $parts.Add('-Reduced')
+    }
+    if ($BaselineSessionDir) {
+        if ($Operation -ne 'Quiet') { throw 'A baseline session is for Quiet only' }
+        $parts.Add(('-BaselineSessionDir "{0}"' -f $BaselineSessionDir.TrimEnd('\')))
     }
     return ($parts -join ' ')
 }
@@ -5174,9 +5498,13 @@ function Build-ActiveMarker {
         # Blocker 2, push A (the Cowork answer of 2026-10-03, point 6): the SID of the racer, from -UserSid of the Quiet,
         # so that the standalone restore and the deadman use it and not the SID of the person who runs them. /2 adds
         # this field only; a /1 marker reads as before. The field is there with no SID also.
-        [string] $UserSid
+        [string] $UserSid,
+        # "Race anyway" (2026-11-08): this session started on top of an unfinished one. The fields are
+        # added to the marker only then, so a marker of an ordinary session is as it was.
+        [string] $PriorSessionId,
+        [string] $PriorSessionDir
     )
-    return [ordered]@{
+    $marker = [ordered]@{
         Schema       = 'simrig.active-session/2'
         SessionId    = $SessionId
         SessionDir   = $SessionDir
@@ -5184,6 +5512,11 @@ function Build-ActiveMarker {
         QuietAt      = Format-SimRigTime -Time $QuietAt
         UserSid      = $(if ([string]::IsNullOrEmpty($UserSid)) { $null } else { $UserSid })
     }
+    if (-not [string]::IsNullOrEmpty($PriorSessionId)) {
+        $marker['PriorSessionId'] = $PriorSessionId
+        $marker['PriorSessionDir'] = $PriorSessionDir
+    }
+    return $marker
 }
 
 function Get-SessionStamp {
@@ -5419,6 +5752,221 @@ function ConvertTo-PreflightViewRow {
     return , @($rows | Sort-Object -Property Rank, Name)
 }
 
+function Get-SimRigWord {
+    <# One word of the table of words (SimRig.Strings.ps1), or the key itself when it is not there. Pure. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)] [hashtable] $Text, [Parameter(Mandatory)] [string] $Key)
+    if ($Text.ContainsKey($Key)) { return [string]$Text[$Key] }
+    return $Key
+}
+
+function Test-PreflightRowSafe {
+    <# True when the row carries Safe = $true (Add-PreflightPlainField). A row with no flag is not safe to ignore. Pure. #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowNull()] $Row)
+    return ($null -ne $Row -and $null -ne $Row.PSObject.Properties['Safe'] -and $Row.Safe -eq $true)
+}
+
+function Get-PreflightRowTitle {
+    <# The plain title of a check row, or its name when it has none. Pure. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)] $Row)
+    if ($null -ne $Row.PSObject.Properties['PlainTitle'] -and -not [string]::IsNullOrWhiteSpace([string]$Row.PlainTitle)) { return [string]$Row.PlainTitle }
+    return [string]$Row.Name
+}
+
+function Get-PreflightTitleSentence {
+    <# The plain titles of some rows as sentences: two named, and the rest counted ("Alpha. Beta. And 1 more."). Pure. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowEmptyCollection()] [object[]] $Row = @())
+    $titles = @(@($Row) | ForEach-Object { Get-PreflightRowTitle -Row $_ } | Select-Object -Unique)
+    if ($titles.Count -eq 0) { return '' }
+    $text = (@($titles | Select-Object -First 2) | ForEach-Object { $_.TrimEnd('.') + '.' }) -join ' '
+    if ($titles.Count -gt 2) { $text += (' And {0} more.' -f ($titles.Count - 2)) }
+    return $text
+}
+
+function ConvertTo-PreflightDetailRow {
+    <#
+        .SYNOPSIS
+        The check list of the details view (design C, beta.2 P6): the problems only, as sentences. "Needs a look" (the Fail and Warn rows),
+        "Check by hand" (the Manual rows), and one line "Details: 113 OK, 37 recorded" that stands for the rest. With -ShowAll the rest
+        follows that line, as the plain rows of ConvertTo-PreflightViewRow. A problem row has the plain title, what was expected and what was
+        found, whether it is safe to ignore, and why it matters; the raw name of the check is at the end for a bug report. Pure.
+
+        .DESCRIPTION
+        A row that has no PlainTitle (the check came without Add-PreflightPlainField) keeps its name and is never safe to ignore. -Text is
+        the table of words (SimRig.Strings.ps1); a key that is not there shows as itself.
+    #>
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param([Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Check, [Parameter(Mandatory)] [hashtable] $Text, [switch] $ShowAll)
+
+    $rows = @($Check | Where-Object { $null -ne $_ })
+    $problem = @($rows | Where-Object { $_.Verdict -eq 'Fail' -or $_.Verdict -eq 'Warn' } | Sort-Object -Property @{ Expression = { if ($_.Verdict -eq 'Fail') { 0 } else { 1 } } }, Name)
+    $manual = @($rows | Where-Object { $_.Verdict -eq 'Manual' } | Sort-Object -Property Name)
+    $rest = @($rows | Where-Object { $_.Verdict -ne 'Fail' -and $_.Verdict -ne 'Warn' -and $_.Verdict -ne 'Manual' })
+    $out = [System.Collections.Generic.List[object]]::new()
+
+    if ($problem.Count -gt 0) {
+        $out.Add([pscustomobject]@{ Name = ((Get-SimRigWord -Text $Text -Key 'Detail_NeedsLook') -f $problem.Count); Detail = ''; Value = ''; Source = ''; Verdict = ''; Rank = -1 })
+        foreach ($c in $problem) {
+            $title = Get-PreflightRowTitle -Row $c
+            $safeWord = if (Test-PreflightRowSafe -Row $c) { Get-SimRigWord -Text $Text -Key 'Detail_SafeYes' } else { Get-SimRigWord -Text $Text -Key 'Detail_SafeNo' }
+            $expected = Format-ViewValue -Value (Get-KnownGoodField -Entry $c -Name 'Expected')
+            $found = Format-ViewValue -Value (Get-KnownGoodField -Entry $c -Name 'Found')
+            $parts = @(((Get-SimRigWord -Text $Text -Key 'Detail_Expected') -f $expected, $found), $safeWord)
+            $why = [string](Get-KnownGoodField -Entry $c -Name 'Why')
+            if ($why) { $parts += $why }
+            $detail = [string](Get-KnownGoodField -Entry $c -Name 'Detail')
+            if ($detail) { $parts += $detail }
+            if ($title -ne [string]$c.Name) { $parts += ('({0})' -f $c.Name) }
+            $out.Add([pscustomobject]@{ Name = $title; Detail = ($parts -join ' '); Value = $found; Source = [string](Get-KnownGoodField -Entry $c -Name 'Source'); Verdict = [string]$c.Verdict; Rank = 0 })
+        }
+    }
+    if ($manual.Count -gt 0) {
+        $out.Add([pscustomobject]@{ Name = ((Get-SimRigWord -Text $Text -Key 'Detail_ByHand') -f $manual.Count); Detail = ''; Value = ''; Source = ''; Verdict = ''; Rank = -1 })
+        foreach ($c in $manual) {
+            $source = [string](Get-KnownGoodField -Entry $c -Name 'Source')
+            $out.Add([pscustomobject]@{ Name = [string]$c.Name; Detail = $source; Value = ''; Source = $source; Verdict = 'Manual'; Rank = 1 })
+        }
+    }
+    $pass = @($rest | Where-Object { $_.Verdict -eq 'Pass' }).Count
+    $recorded = $rest.Count - $pass
+    if ($rest.Count -gt 0) {
+        $out.Add([pscustomobject]@{ Name = ((Get-SimRigWord -Text $Text -Key 'Detail_Rest') -f $pass, $recorded); Detail = ''; Value = ''; Source = ''; Verdict = ''; Rank = -1 })
+        if ($ShowAll) {
+            $viewRows = ConvertTo-PreflightViewRow -Check $rest
+            foreach ($v in $viewRows) { $out.Add($v) }
+        }
+    }
+    return , $out.ToArray()
+}
+
+function Add-PreflightPlainField {
+    <#
+        .SYNOPSIS
+        Gives each check row its plain wording (beta.2 P5, design C): PlainTitle, Why and Safe. A row that has no entry in
+        -Plain (known-good.psd1, the Plain table) gets its own name, no Why, and Safe = $false: a row is never safe to
+        ignore by default. Returns new objects; the rows that come in are not changed. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param([AllowEmptyCollection()] [object[]] $Check = @(), [AllowNull()] $Plain)
+
+    $out = foreach ($row in @($Check)) {
+        $entry = $null
+        if ($null -ne $Plain -and $null -ne $row -and $Plain -is [System.Collections.IDictionary] -and $Plain.Contains([string]$row.Name)) { $entry = $Plain[[string]$row.Name] }
+        $copy = $row.PSObject.Copy()
+        $title = if ($null -ne $entry -and $entry -is [System.Collections.IDictionary] -and $entry.Contains('Title')) { [string]$entry['Title'] } else { [string]$row.Name }
+        $why = if ($null -ne $entry -and $entry -is [System.Collections.IDictionary] -and $entry.Contains('Why')) { [string]$entry['Why'] } else { '' }
+        $safe = ($null -ne $entry -and $entry -is [System.Collections.IDictionary] -and $entry.Contains('Safe') -and $entry['Safe'] -is [bool] -and [bool]$entry['Safe'])
+        $copy | Add-Member -NotePropertyName PlainTitle -NotePropertyValue $title -Force
+        $copy | Add-Member -NotePropertyName Why -NotePropertyValue $why -Force
+        $copy | Add-Member -NotePropertyName Safe -NotePropertyValue $safe -Force
+        $copy
+    }
+    return , @($out)
+}
+
+function Get-SimRigStepProgress {
+    <#
+        .SYNOPSIS
+        "12 of 55" for the main screen while the elevated step runs (beta.2 P5.6): the number of steps that the child has logged
+        so far, and the number it will have (an estimate that never falls below what is already done). Pure: it reads the text
+        of the log of the child, which the child writes one line at a time (Write-ActionLog), and nothing else.
+
+        .DESCRIPTION
+        A step line is "<time> [<Operation> <id>] [SENT|WHATIF|SKIP|REFUSED|FAIL] <Op> <Id> ...". A read-back line has
+        "read-back" where the Op is, and is not a step. Returns Step $null when no step has been logged yet, and Total $null
+        when no total is known, so the screen shows no number rather than a wrong one.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([AllowNull()] [AllowEmptyString()] [string] $LogText, [int] $EstimatedTotal = 0)
+    $done = 0
+    if (-not [string]::IsNullOrEmpty($LogText)) { $done = [regex]::Matches($LogText, '(?m)\] \[(SENT|WHATIF|SKIP|REFUSED|FAIL)\] \w+ ').Count }
+    $total = if ($EstimatedTotal -gt 0) { [Math]::Max($EstimatedTotal, $done) } else { $null }
+    return [pscustomobject]@{ Step = $(if ($done -gt 0) { $done } else { $null }); Total = $total }
+}
+
+function Get-SimRigPreflightMainFact {
+    <#
+        .SYNOPSIS
+        The facts of a finished check that the main screen needs (beta.2 P5): how many failed rows block, how many are notes that
+        are safe to ignore, the sentence of the notes, the sentence of the blocking rows, and how many rows passed. The words
+        are the plain titles of the rows (Add-PreflightPlainField), or the row names where there is no plain title. Pure.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Summary', Justification = 'The caller passes the summary of the check with the rows; the facts here come from the rows, and the parameter stays so the call keeps one shape.')]
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([AllowEmptyCollection()] [object[]] $Check = @(), [AllowNull()] $Summary)
+
+    $rows = @($Check | Where-Object { $null -ne $_ })
+    $failed = @($rows | Where-Object { $_.Verdict -eq 'Fail' })
+    $safe = @($failed | Where-Object { Test-PreflightRowSafe -Row $_ })
+    $blocking = @($failed | Where-Object { -not (Test-PreflightRowSafe -Row $_) })
+    return @{
+        ProblemCount = $blocking.Count
+        NoteCount    = $safe.Count
+        NoteText     = (Get-PreflightTitleSentence -Row $safe)
+        ProblemText  = (Get-PreflightTitleSentence -Row $blocking)
+        OkCount      = @($rows | Where-Object { $_.Verdict -eq 'Pass' }).Count
+    }
+}
+
+function Get-SimRigRestoreCount {
+    <#
+        .SYNOPSIS
+        The numbers of a put back for the main screen (beta.2 P5): how many items there were, how many are back, and how many
+        are not. An item that Windows refused at quiet time is not counted as "not put back" (it is "Protected by Windows"). Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([AllowNull()] $Verdict)
+    $items = @()
+    if ($null -ne $Verdict -and $null -ne $Verdict.PSObject.Properties['Items']) { $items = @($Verdict.Items | Where-Object { $null -ne $_ }) }
+    $failed = @($items | Where-Object { -not $_.Pass -and -not (Test-SimRigVerdictItemRefused -Item $_) })
+    return [pscustomobject]@{ Total = $items.Count; PutBack = ($items.Count - $failed.Count); NotPutBack = $failed.Count }
+}
+
+function Get-PreflightSummaryWithNote {
+    <#
+        .SYNOPSIS
+        Get-PreflightSummary, with the rule of design C: a Fail that is marked Safe does not block. The screen stays
+        "Ready to race" and shows a note. With no Safe row among the failed rows the result is the summary itself, so
+        the golden files and the old callers see no change. Otherwise Ready is true when no failed row is blocking, the
+        Line says READY and names the notes, and Blocking, Note and NoteName are added. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([AllowEmptyCollection()] [object[]] $Check = @())
+
+    $summary = Get-PreflightSummary -Check $Check
+    $failed = @(@($Check) | Where-Object { $_.Verdict -eq 'Fail' })
+    $safe = @($failed | Where-Object { $null -ne $_.PSObject.Properties['Safe'] -and $_.Safe -eq $true })
+    if ($safe.Count -eq 0) { return $summary }
+    $blocking = @($failed | Where-Object { -not ($null -ne $_.PSObject.Properties['Safe'] -and $_.Safe -eq $true) })
+    $noteName = @($safe | ForEach-Object { [string]$_.Name } | Select-Object -Unique)
+    $line = if ($blocking.Count -eq 0) {
+        'READY - {0} checks, {1} note(s) that are safe to ignore: {2}' -f @($Check).Count, $safe.Count, ($noteName -join ', ')
+    }
+    else {
+        'NOT READY - {0} fail: {1}' -f $blocking.Count, ((@($blocking | ForEach-Object { [string]$_.Name } | Select-Object -Unique)) -join ', ')
+    }
+    $result = $summary.PSObject.Copy()
+    $result.Ready = ($blocking.Count -eq 0)
+    $result.Line = $line
+    $result | Add-Member -NotePropertyName Blocking -NotePropertyValue $blocking.Count -Force
+    $result | Add-Member -NotePropertyName Note -NotePropertyValue $safe.Count -Force
+    $result | Add-Member -NotePropertyName NoteName -NotePropertyValue $noteName -Force
+    return $result
+}
+
 function Get-PreflightBanner {
     <#
         .SYNOPSIS
@@ -5531,8 +6079,10 @@ function Get-RestoreBannerText {
 
     if ($failed.Count -eq 0) {
         if ($refused.Count -le 3) { return $line }
-        $passCount = @($items | Where-Object { $_.Pass }).Count
-        return ('Windows healthy - {0} of {1} items match the snapshot. {2} items differ, and SimRig did not change them: Windows refused the change at quiet time. The list below names each one.' -f $passCount, $items.Count, $refused.Count)
+        $protectedCount = @($items | Where-Object { Test-SimRigVerdictItemProtected -Item $_ }).Count
+        $passCount = @($items | Where-Object { $_.Pass }).Count - $protectedCount
+        $protectedText = if ($protectedCount -gt 0) { ' {0} protected by Windows - expected.' -f $protectedCount } else { '' }
+        return ('Windows healthy - {0} of {1} items match the snapshot.{3} {2} items differ, and SimRig did not change them: Windows refused the change at quiet time. The list below names each one.' -f $passCount, $items.Count, $refused.Count, $protectedText)
     }
 
     # The first sentence: the failed items. Their names are in it when the failed
@@ -5610,7 +6160,15 @@ function ConvertTo-QuietViewRow {
     #>
     [CmdletBinding()]
     [OutputType([object[]])]
-    param([Parameter(Mandatory)] [object] $Result)
+    param(
+        [Parameter(Mandatory)] [object] $Result,
+        # Review P6 fix 7: the quiet items of this PC. A refused step is "protected, expected" only for an item that has Protected = $true;
+        # a refused step of any other item (or with no items given) is a Fail row.
+        [AllowNull()] [object[]] $QuietItem = $null,
+        # The two texts, from Get-SimRigQuietRowText (the engine does not load the strings file). A missing key shows as the key.
+        [AllowNull()] [hashtable] $Text = $null
+    )
+    $protectedId = @(@($QuietItem) | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['Protected'] -and $_.Protected -eq $true } | ForEach-Object { [string]$_.Id })
     $rows = [System.Collections.Generic.List[object]]::new()
     foreach ($s in @($Result.Steps | Where-Object { $_.Status -eq 'Failed' })) {
         $rows.Add([pscustomobject]@{ Name = [string]$s.Id; Detail = ('{0} failed: {1}' -f $s.Op, $s.Message); Value = '-'; Source = 'elevated child'; Verdict = 'Fail' })
@@ -5618,16 +6176,28 @@ function ConvertTo-QuietViewRow {
     foreach ($r in @($Result.ReadBack | Where-Object { -not $_.Match })) {
         $rows.Add([pscustomobject]@{ Name = [string]$r.Id; Detail = ('read back {0}: expected {1}' -f $r.Field, (Format-ViewValue $r.Expected)); Value = (Format-ViewValue $r.Actual); Source = 'read-back'; Verdict = 'Fail' })
     }
+    # beta.2 item 12 (option a): a step that Windows refused on a protected item is expected, not a problem. One Info row each, in the
+    # words of the screen; the watcher stays (the race watch still records what Windows does with these items).
+    foreach ($s in @($Result.Steps | Where-Object { $_.Status -eq 'Refused' })) {
+        if ($protectedId -contains [string]$s.Id) {
+            $rows.Add([pscustomobject]@{ Name = [string]$s.Id; Detail = (Get-SimRigRowText -Table $Text -Key 'ProtectedExpected'); Value = '-'; Source = 'elevated child'; Verdict = 'Info' })
+        }
+        else {
+            $rows.Add([pscustomobject]@{ Name = [string]$s.Id; Detail = ((Get-SimRigRowText -Table $Text -Key 'RefusedNotProtected') -f $s.Op, $s.Message); Value = '-'; Source = 'elevated child'; Verdict = 'Fail' })
+        }
+    }
     foreach ($kind in 'Service', 'Task', 'Registry', 'Defender', 'Process') {
         $steps = @($Result.Steps | Where-Object { $_.Id -like "$kind`:*" })
         if ($steps.Count -eq 0) { continue }
         $ids = @($steps | Select-Object -ExpandProperty Id -Unique)
         $skipped = @($steps | Where-Object { $_.Status -eq 'Skipped' } | Select-Object -ExpandProperty Id -Unique).Count
         $bad = @($steps | Where-Object { $_.Status -eq 'Failed' } | Select-Object -ExpandProperty Id -Unique).Count
-        $refused = @($steps | Where-Object { $_.Status -eq 'Refused' } | Select-Object -ExpandProperty Id -Unique).Count
+        $refusedId = @($steps | Where-Object { $_.Status -eq 'Refused' } | Select-Object -ExpandProperty Id -Unique)
+        $refused = @($refusedId | Where-Object { $protectedId -contains [string]$_ }).Count
+        $bad += @($refusedId | Where-Object { $protectedId -notcontains [string]$_ }).Count
         $verdict = if ($bad -gt 0) { 'Fail' } elseif ($Result.WhatIf) { 'Info' } else { 'OK' }
         $rows.Add([pscustomobject]@{
-                Name = (Get-SimRigQuietGroupName -Kind $kind); Detail = ('{0} items, {1} skipped (not on this build or nothing to do), {2} refused by Windows (protected)' -f $ids.Count, $skipped, $refused)
+                Name = (Get-SimRigQuietGroupName -Kind $kind); Detail = ((Get-SimRigRowText -Table $Text -Key 'GroupDetail') -f $ids.Count, $skipped, $refused)
                 Value = ('{0} / {1}' -f ($ids.Count - $bad - $refused), $ids.Count); Source = 'quiet-list.psd1'; Verdict = $verdict
             })
     }
@@ -5657,10 +6227,18 @@ function ConvertTo-RestoreViewRow {
                 Value = [string]$i.Found; Source = 'quiet record'; Verdict = 'Info'
             })
     }
+    # 2026-11-08. A protected item at the Windows default: Info, named, and never Fail.
+    foreach ($i in @($verdict.Items | Where-Object { Test-SimRigVerdictItemProtected -Item $_ })) {
+        $rows.Add([pscustomobject]@{
+                Name = [string]$i.Id; Detail = 'Protected by Windows - expected (reads at the Windows default; the snapshot value was written and Windows changed it back)'
+                Value = [string]$i.Found; Source = 'known-good'; Verdict = 'Info'
+            })
+    }
     foreach ($kind in 'Service', 'Task', 'Registry', 'Defender') {
         $items = @($verdict.Items | Where-Object { $_.Id -like "$kind`:*" })
         if ($items.Count -eq 0) { continue }
-        $ok = @($items | Where-Object { $_.Pass }).Count
+        $prot = @($items | Where-Object { Test-SimRigVerdictItemProtected -Item $_ }).Count
+        $ok = @($items | Where-Object { $_.Pass }).Count - $prot
         $bad = @($items | Where-Object { -not $_.Pass -and -not (& $isRefused $_) }).Count
         $ref = @($items | Where-Object { & $isRefused $_ }).Count
         $v = if ($bad -gt 0) { 'Fail' } elseif ($ref -gt 0) { 'Info' } else { 'Match' }
@@ -5674,12 +6252,13 @@ function ConvertTo-RestoreViewRow {
             $notRestored = if ($bad -gt 0) { ' {0} not restored;' -f $bad } else { '' }
             $rows.Add([pscustomobject]@{
                     Name = (Get-SimRigQuietGroupName -Kind $kind)
-                    Detail = ('{0} restored to their snapshot values;{1} {2}, refused by Windows at quiet time' -f $ok, $notRestored, $differ)
-                    Value = ('{0} / {1}' -f $ok, $items.Count); Source = 'snapshot'; Verdict = $v
+                    Detail = ('{0} restored to their snapshot values;{1} {2}, refused by Windows at quiet time{3}' -f $ok, $notRestored, $differ, $(if ($prot -gt 0) { '; ' + $prot + ' protected by Windows - expected' } else { '' }))
+                    Value = ('{0} / {1}' -f ($ok + $prot), $items.Count); Source = 'snapshot'; Verdict = $v
                 })
             continue
         }
-        $rows.Add([pscustomobject]@{ Name = (Get-SimRigQuietGroupName -Kind $kind); Detail = 'restored to their snapshot values'; Value = ('{0} / {1}' -f $ok, $items.Count); Source = 'snapshot'; Verdict = $v })
+        $detail = if ($prot -gt 0) { '{0} restored to their snapshot values; {1} protected by Windows - expected' -f $ok, $prot } else { 'restored to their snapshot values' }
+        $rows.Add([pscustomobject]@{ Name = (Get-SimRigQuietGroupName -Kind $kind); Detail = $detail; Value = ('{0} / {1}' -f ($ok + $prot), $items.Count); Source = 'snapshot'; Verdict = $v })
     }
     foreach ($w in @($verdict.Warnings)) {
         $rows.Add([pscustomobject]@{ Name = 'Warning'; Detail = [string]$w; Value = '-'; Source = 'verdict'; Verdict = 'Warn' })
@@ -5853,10 +6432,11 @@ function Get-RestoreDoneText {
         throw 'Get-RestoreDoneText is for a green verdict only. This verdict is not known to be green.'
     }
     $count = @(@(Get-KnownGoodField -Entry $Verdict -Name 'Items') | Where-Object { Test-SimRigVerdictItemRefused -Item $_ }).Count
+    $protectedCount = @(@(Get-KnownGoodField -Entry $Verdict -Name 'Items') | Where-Object { Test-SimRigVerdictItemProtected -Item $_ }).Count
     if ($count -eq 0) {
         return [pscustomobject]@{
             StepText     = 'verified'
-            Subtitle     = 'Windows restored and verified. Push the bundle to the NAS.'
+            Subtitle     = $(if ($protectedCount -gt 0) { 'Windows restored and verified. {0} protected by Windows - expected. Push the bundle to the NAS.' -f $protectedCount } else { 'Windows restored and verified. Push the bundle to the NAS.' })
             BannerTitle  = 'Restore verified'
             RefusedCount = 0
         }

@@ -71,6 +71,114 @@
     # Console startup, graded by the self-test (v4.0.3). Seconds from process start.
     Startup = @{ WindowMaxSeconds = 3; PreflightMaxSeconds = 20 }
 
+    # beta.2 P5 (design C): the plain wording of a check row, and whether a failed row blocks. The key is the row name.
+    # Title is a sentence a person understands; Why is one line that says why it matters (or does not); Safe $true
+    # means that a Fail of this row does not make the screen "Not ready": it is shown as a note that is safe to ignore.
+    # A row that is not here has no plain wording and is never safe to ignore (Add-PreflightPlainField).
+    Plain = @{
+        'Service: UsoSvc' = @{
+            Title = 'The Windows Update helper starts in a different way than expected'
+            Why   = 'It only decides when Windows looks for updates. It does not change how the PC races.'
+            Safe  = $true
+        }
+    }
+
+    # beta.2 P6 (design C, "What SimRig changes"): the group and the plain name of each quiet item, by its id. The panel is built from this
+    # table and from the quiet list, not from a list in the view. The groups are the eight of the design and a ninth for the apps that are closed
+    # (Strings: Panel_Group_<key>_Name and _Desc). Every quiet item has an entry (Data.Tests checks it).
+    QuietPlain = @{
+        'Service:WaaSMedicSvc' = @{ Group = 'updates'; Name = 'Update Medic service' }
+        'Defender:RealtimeMonitoring' = @{ Group = 'defender'; Name = 'Real-time scanning' }
+        'Registry:HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance\MaintenanceDisabled' = @{ Group = 'maintenance'; Name = 'Automatic maintenance' }
+        'Service:InstallService' = @{ Group = 'updates'; Name = 'Install service' }
+        'Service:edgeupdate' = @{ Group = 'edge'; Name = 'Edge update service' }
+        'Service:edgeupdatem' = @{ Group = 'edge'; Name = 'Edge update service (manual)' }
+        'Service:PcaSvc' = @{ Group = 'diagnostics'; Name = 'Compatibility Assistant service' }
+        'Task:\Microsoft\Windows\WindowsUpdate\Scheduled Start' = @{ Group = 'updates'; Name = 'Scheduled update start' }
+        'Task:\Microsoft\Windows\Application Experience\MareBackup' = @{ Group = 'diagnostics'; Name = 'Compatibility backup' }
+        'Task:\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser Exp' = @{ Group = 'diagnostics'; Name = 'Compatibility appraiser' }
+        'Task:\Microsoft\Windows\Application Experience\PcaPatchDbTask' = @{ Group = 'diagnostics'; Name = 'Compatibility database patch' }
+        'Task:\Microsoft\Windows\Application Experience\SdbinstMergeDbTask' = @{ Group = 'diagnostics'; Name = 'Compatibility database merge' }
+        'Task:\Microsoft\Windows\Application Experience\StartupAppTask' = @{ Group = 'diagnostics'; Name = 'Startup app check' }
+        'Service:bits' = @{ Group = 'updates'; Name = 'Background transfer (BITS)' }
+        'Service:DoSvc' = @{ Group = 'updates'; Name = 'Delivery Optimization' }
+        'Task:\Microsoft\Windows\WaaSMedic\PerformRemediation' = @{ Group = 'updates'; Name = 'Update Medic repair' }
+        'Task:\Microsoft\Windows\InstallService\SmartRetry' = @{ Group = 'updates'; Name = 'Smart retry' }
+        'Task:\Microsoft\Windows\InstallService\WakeUpAndContinueUpdates' = @{ Group = 'updates'; Name = 'Wake up and continue updates' }
+        'Task:\Microsoft\Windows\InstallService\WakeUpAndScanForUpdates' = @{ Group = 'updates'; Name = 'Wake up and scan' }
+        'Task:\Microsoft\Windows\UpdateOrchestrator\Report policies' = @{ Group = 'updates'; Name = 'Update policy report' }
+        'Task:\Microsoft\Windows\UpdateOrchestrator\USO_UxBroker' = @{ Group = 'updates'; Name = 'Update screen broker' }
+        'Task:\Microsoft\Windows\UpdateOrchestrator\UUS Failover Task' = @{ Group = 'updates'; Name = 'Update failover' }
+        'Task:\Microsoft\Windows\UpdateOrchestrator\UIEOrchestrator' = @{ Group = 'updates'; Name = 'Update UI orchestrator' }
+        'Task:\Microsoft\Windows\UpdateOrchestrator\StartOobeAppsScanAfterUpdate' = @{ Group = 'updates'; Name = 'Setup app scan (after update)' }
+        'Task:\Microsoft\Windows\UpdateOrchestrator\StartOobeAppsScan_LicenseAccepted' = @{ Group = 'updates'; Name = 'Setup app scan (license)' }
+        'Task:\Microsoft\Windows\Defrag\ScheduledDefrag' = @{ Group = 'maintenance'; Name = 'Defrag' }
+        'Task:\Microsoft\Windows\DiskCleanup\SilentCleanup' = @{ Group = 'maintenance'; Name = 'Disk cleanup' }
+        'Task:\Microsoft\Windows\DiskFootprint\Diagnostics' = @{ Group = 'maintenance'; Name = 'Disk footprint check' }
+        'Task:\Microsoft\Windows\DiskFootprint\StorageSense' = @{ Group = 'maintenance'; Name = 'Storage Sense' }
+        'Task:\Microsoft\Windows\Chkdsk\ProactiveScan' = @{ Group = 'maintenance'; Name = 'Disk check (Chkdsk)' }
+        'Task:\Microsoft\Windows\Maintenance\WinSAT' = @{ Group = 'maintenance'; Name = 'System rating (WinSAT)' }
+        'Task:\Microsoft\Windows\Servicing\StartComponentCleanup' = @{ Group = 'maintenance'; Name = 'Component cleanup' }
+        'Task:\Microsoft\Windows\Registry\RegIdleBackup' = @{ Group = 'maintenance'; Name = 'Registry backup' }
+        'Task:\Microsoft\Windows\StateRepository\MaintenanceTasks' = @{ Group = 'maintenance'; Name = 'App state cleanup' }
+        'Registry:HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore\AutoDownload' = @{ Group = 'edge'; Name = 'Store auto-download' }
+        'Task:\Microsoft\Windows\Flighting\FeatureConfig\ReconcileFeatures' = @{ Group = 'diagnostics'; Name = 'Feature config sync' }
+        'Task:\Microsoft\Windows\Flighting\FeatureConfig\UsageDataReceiver' = @{ Group = 'diagnostics'; Name = 'Usage data receiver' }
+        'Task:\Microsoft\Windows\Flighting\OneSettings\RefreshCache' = @{ Group = 'diagnostics'; Name = 'Settings cache refresh' }
+        'Task:\Microsoft\Windows\Hotpatch\Monitoring' = @{ Group = 'updates'; Name = 'Hotpatch monitoring' }
+        'Task:\Microsoft\Windows\Sysmain\WsSwapAssessmentTask' = @{ Group = 'maintenance'; Name = 'Swap file check' }
+        'Task:\Microsoft\Windows\DeviceDirectoryClient\RegisterUserDevice' = @{ Group = 'devices'; Name = 'Register device' }
+        'Task:\Microsoft\Windows\DeviceDirectoryClient\RegisterDevicePeriodic24' = @{ Group = 'devices'; Name = 'Register device (daily)' }
+        'Task:\Microsoft\Windows\UpdateOrchestrator\Start Oobe Expedite Work' = @{ Group = 'updates'; Name = 'Setup expedite work' }
+        'Task:\Microsoft\Windows\Diagnosis\Scheduled' = @{ Group = 'diagnostics'; Name = 'Scheduled diagnosis' }
+        'Task:\Microsoft\Windows\Feedback\Siuf\DmClient' = @{ Group = 'diagnostics'; Name = 'Feedback client' }
+        'Task:\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip' = @{ Group = 'diagnostics'; Name = 'USB usage data' }
+        'Task:\Microsoft\Windows\Windows Defender\Windows Defender Scheduled Scan' = @{ Group = 'defender'; Name = 'Scheduled scan' }
+        'Task:\Microsoft\Windows\UpdateOrchestrator\Schedule Work' = @{ Group = 'updates'; Name = 'Schedule work' }
+        'Service:wuauserv' = @{ Group = 'updates'; Name = 'Windows Update service' }
+        'Service:UsoSvc' = @{ Group = 'updates'; Name = 'Update Orchestrator service' }
+        'Service:WSearch' = @{ Group = 'services'; Name = 'Windows Search' }
+        'Service:Spooler' = @{ Group = 'services'; Name = 'Printing' }
+        'Service:WlanSvc' = @{ Group = 'services'; Name = 'Wi-Fi' }
+        'Service:bthserv' = @{ Group = 'services'; Name = 'Bluetooth support' }
+        'Service:BTAGService' = @{ Group = 'services'; Name = 'Bluetooth audio gateway' }
+        'Service:BthAvctpSvc' = @{ Group = 'services'; Name = 'Bluetooth audio control' }
+        'Service:XblAuthManager' = @{ Group = 'services'; Name = 'Xbox sign-in' }
+        'Service:bzserv' = @{ Group = 'services'; Name = 'Backblaze' }
+        'Registry:HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR\AppCaptureEnabled' = @{ Group = 'gamebar'; Name = 'Game capture' }
+        'Registry:HKCU:\Software\Microsoft\GameBar\AllowAutoGameMode' = @{ Group = 'gamebar'; Name = 'Game Mode auto switch' }
+        'Registry:HKCU:\Software\Microsoft\GameBar\AutoGameModeEnabled' = @{ Group = 'gamebar'; Name = 'Game Mode auto start' }
+        'Registry:HKLM:\SYSTEM\CurrentControlSet\Services\USB\DisableSelectiveSuspend' = @{ Group = 'gamebar'; Name = 'USB selective suspend' }
+        'Task:\Microsoft\Windows\InstallService\ScanForUpdates' = @{ Group = 'updates'; Name = 'Scan for updates' }
+        'Task:\Microsoft\Windows\InstallService\ScanForUpdatesAsUser' = @{ Group = 'updates'; Name = 'Scan for updates (as user)' }
+        'Task:\Microsoft\Windows\UpdateOrchestrator\Schedule Scan' = @{ Group = 'updates'; Name = 'Schedule scan' }
+        'Task:\Microsoft\Windows\UpdateOrchestrator\Schedule Scan Static Task' = @{ Group = 'updates'; Name = 'Schedule scan (static)' }
+        'Task:\Microsoft\Windows\PushToInstall\LoginCheck' = @{ Group = 'updates'; Name = 'Push-to-install login check' }
+        'Task:\Microsoft\Windows\PushToInstall\Registration' = @{ Group = 'updates'; Name = 'Push-to-install registration' }
+        'Task:\Microsoft\Windows\LanguageComponentsInstaller\ReconcileLanguageResources' = @{ Group = 'updates'; Name = 'Language resources' }
+        'Task:\MicrosoftEdgeUpdateTaskMachineCore' = @{ Group = 'edge'; Name = 'Edge update task (core)' }
+        'Task:\MicrosoftEdgeUpdateTaskMachineUA' = @{ Group = 'edge'; Name = 'Edge update task (user)' }
+        'Process:OneDrive' = @{ Group = 'apps'; Name = 'OneDrive' }
+        'Process:chrome' = @{ Group = 'apps'; Name = 'Chrome' }
+        'Process:Claude' = @{ Group = 'apps'; Name = 'Claude' }
+        'Task:\Microsoft\Windows\DeviceDirectoryClient\RegisterDeviceProtectionStateChanged' = @{ Group = 'devices'; Name = 'Protection state change' }
+        'Task:\Microsoft\Windows\Windows Error Reporting\QueueReporting' = @{ Group = 'diagnostics'; Name = 'Error reporting queue' }
+        'Task:\Microsoft\Windows\WindowsAI\Settings\InitialConfiguration' = @{ Group = 'diagnostics'; Name = 'Windows AI setup' }
+        'Task:\Microsoft\Windows\Flighting\FeatureConfig\GovernedFeatureUsageProcessing' = @{ Group = 'diagnostics'; Name = 'Feature usage processing' }
+        'Task:\Microsoft\Windows\Flighting\FeatureConfig\ReconcileConfigs' = @{ Group = 'diagnostics'; Name = 'Feature config reconcile' }
+        'Task:\Microsoft\Windows\Flighting\FeatureConfig\SafeguardsReconciliation' = @{ Group = 'diagnostics'; Name = 'Safeguards sync' }
+        'Task:\Microsoft\Windows\Flighting\FeatureConfig\UsageDataFlushing' = @{ Group = 'diagnostics'; Name = 'Usage data flush' }
+        'Task:\Microsoft\Windows\Flighting\FeatureConfig\UsageDataReporting' = @{ Group = 'diagnostics'; Name = 'Usage data report' }
+        'Task:\Microsoft\Windows\Feedback\Siuf\DmClientOnScenarioDownload' = @{ Group = 'diagnostics'; Name = 'Feedback client (scenario)' }
+        'Task:\Microsoft\Windows\DeviceDirectoryClient\HandleCommand' = @{ Group = 'devices'; Name = 'Device command' }
+        'Task:\Microsoft\Windows\DeviceDirectoryClient\HandleWnsCommand' = @{ Group = 'devices'; Name = 'Device push command' }
+        'Task:\Microsoft\Windows\DeviceDirectoryClient\LocateCommandUserSession' = @{ Group = 'devices'; Name = 'Locate user session' }
+        'Task:\Microsoft\Windows\DeviceDirectoryClient\RegisterDeviceAccountChange' = @{ Group = 'devices'; Name = 'Account change registration' }
+        'Task:\Microsoft\Windows\DeviceDirectoryClient\RegisterDeviceLocationRightsChange' = @{ Group = 'devices'; Name = 'Location rights registration' }
+        'Task:\Microsoft\Windows\DeviceDirectoryClient\RegisterDevicePolicyChange' = @{ Group = 'devices'; Name = 'Policy change registration' }
+        'Task:\Microsoft\Windows\DeviceDirectoryClient\RegisterDeviceWnsFallback' = @{ Group = 'devices'; Name = 'Push fallback registration' }
+    }
+
     # --- Services: known-good ENABLED start type (flag 5) --------------------
     # Every quiet-list Service Id has an entry here (Data.Tests.ps1 checks this).
     # Source: known-good-2026-09-19_0857/sc-qc.txt (StartType) and sc-query.txt
@@ -84,7 +192,7 @@
         'bits'           = @{ StartType = 'Manual';          State = 'Stopped'; AlsoAccept = @('AutomaticDelayed'); SelfSwitches = @('Manual', 'AutomaticDelayed') }   # BITS switches itself Manual <-> AutomaticDelayed (rig 2026-09-19 19:31, mid self-test)
         'DoSvc'          = @{ StartType = 'AutomaticDelayed'; State = 'Running' }
         'wuauserv'       = @{ StartType = 'Manual';          State = 'Running'; AlsoAccept = @('Automatic') }   # AlsoAccept: Windows Update sets Automatic by itself (rig 2026-09-19 after a clean reboot). Disabled still fails (flag 5).
-        'UsoSvc'         = @{ StartType = 'Automatic';       State = 'Running' }
+        'UsoSvc'         = @{ StartType = 'Automatic';       State = 'Running'; AlsoAccept = @('AutomaticDelayed') }   # AlsoAccept (beta.2 item 9b): Windows default on the rig is AutomaticDelayed (rig 2026-11-05, 2026-11-29). Disabled still fails (flag 5).
         'WSearch'        = @{ StartType = 'AutomaticDelayed'; State = 'Running' }
         'Spooler'        = @{ StartType = 'Automatic';       State = 'Running' }
         'WlanSvc'        = @{ StartType = 'Automatic';       State = 'Running' }

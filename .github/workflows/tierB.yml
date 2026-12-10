@@ -342,14 +342,14 @@ jobs:
 
           # layout-start
           # RF-3. On 2026-09-30 and 2026-10-01 this job was green with a picture
-          # where the banner filled the window, the banner text was in a column of
-          # about 25 px, and no check row was seen. A script cannot read a picture.
-          # So the console writes the sizes that it measured (the field Layout of
-          # the report), and these lines are red for a first screen that hides the
-          # list of what to do. A tier A test runs the lines between the two
-          # markers against made-up reports. It needs $doc and $problem.
+          # where the banner filled the window and no check row was seen. A script
+          # cannot read a picture. So the console writes what it measured (the field
+          # Layout of the report). Design C (P9.2): the main screen is measured as it
+          # opens, then the check list on the details screen. A tier A test runs the
+          # lines between the two markers against made-up reports. It needs $doc and
+          # $problem.
           #
-          # What these numbers do not see: a row that is in view and is behind
+          # What these values do not see: a part that is in view and is behind
           # another element. A person must look at the picture.
           $layout = if ($null -ne $doc -and $doc.PSObject.Properties['Layout']) { $doc.Layout } else { $null }
           if ($null -eq $layout -or $layout -is [string] -or $layout -is [array]) {
@@ -357,16 +357,44 @@ jobs:
           }
           else {
               $measured = @{}
-              foreach ($name in 'WindowHeight', 'BannerHeight', 'BannerTextWidth', 'BannerButtons', 'BannerButtonsInView', 'CheckRows', 'CheckRowsInView') {
+              $flag = @{}
+              $numberName = @('WindowHeight', 'LinksVisible', 'LinksInView', 'BarTextsVisible', 'BarTextsInBar', 'CheckRows', 'CheckRowsInView')
+              $flagName = @('TitleVisible', 'TitleInView', 'TitleCut', 'LineVisible', 'LineInView', 'LineCut',
+                  'MainButtonVisible', 'MainButtonInView', 'MainButtonCut', 'ToolsBoxVisible', 'ToolsBoxInView', 'MoreButtonVisible', 'MoreButtonInView',
+                  'StatusBarVisible', 'StatusBarInView', 'BannerVisible', 'DetailsOpened')
+              # The banner limits apply while the banner shows. A report that does not say whether it shows is a problem above.
+              if ($layout.PSObject.Properties['BannerVisible'] -and $layout.BannerVisible -is [bool] -and $layout.BannerVisible) {
+                  $numberName += 'BannerHeight', 'BannerTextWidth'
+                  $flagName += 'BannerTitleTrimmed', 'BannerTextScrolls'
+              }
+              foreach ($name in $numberName) {
                   $value = if ($layout.PSObject.Properties[$name]) { $layout.$name } else { '(no field)' }
                   if ($value -is [int] -or $value -is [long] -or $value -is [double] -or $value -is [decimal]) { $measured[$name] = [double]$value }
                   else { $problem.Add("layout: $name was not measured: $value") }
               }
-              $flag = @{}
-              foreach ($name in 'SubtitleTrimmed', 'BannerTitleTrimmed', 'BannerTextScrolls') {
+              foreach ($name in $flagName) {
                   $value = if ($layout.PSObject.Properties[$name]) { $layout.$name } else { '(no field)' }
                   if ($value -is [bool]) { $flag[$name] = $value }
                   else { $problem.Add("layout: $name was not measured: $value") }
+              }
+              # Each of these must be true.
+              foreach ($name in 'TitleVisible', 'TitleInView', 'LineVisible', 'LineInView', 'MainButtonVisible', 'MainButtonInView',
+                  'ToolsBoxVisible', 'ToolsBoxInView', 'MoreButtonVisible', 'MoreButtonInView', 'StatusBarVisible', 'StatusBarInView', 'DetailsOpened') {
+                  if ($flag.ContainsKey($name) -and -not $flag[$name]) { $problem.Add("layout: $name is false") }
+              }
+              # Each of these must be false.
+              foreach ($name in 'TitleCut', 'LineCut', 'MainButtonCut', 'BannerTitleTrimmed', 'BannerTextScrolls') {
+                  if ($flag.ContainsKey($name) -and $flag[$name]) { $problem.Add("layout: $name is true, so a text is not shown in full") }
+              }
+              # The runner is NOT READY, so its main screen has at least the link "Start anyway".
+              if ($measured.ContainsKey('LinksVisible') -and $measured.LinksVisible -lt 1) { $problem.Add('layout: the main screen has no visible link') }
+              if ($measured.ContainsKey('LinksVisible') -and $measured.ContainsKey('LinksInView') -and $measured.LinksInView -ne $measured.LinksVisible) {
+                  $problem.Add("layout: $($measured.LinksInView) of $($measured.LinksVisible) links are inside the window")
+              }
+              # Four steps and the Windows state are always in the bar.
+              if ($measured.ContainsKey('BarTextsVisible') -and $measured.BarTextsVisible -lt 5) { $problem.Add("layout: the status bar shows only $($measured.BarTextsVisible) texts, and the limit is 5") }
+              if ($measured.ContainsKey('BarTextsVisible') -and $measured.ContainsKey('BarTextsInBar') -and $measured.BarTextsInBar -ne $measured.BarTextsVisible) {
+                  $problem.Add("layout: $($measured.BarTextsInBar) of $($measured.BarTextsVisible) texts of the status bar are inside it")
               }
               if ($measured.ContainsKey('CheckRows') -and $measured.CheckRows -lt 20) { $problem.Add("layout: the check list has only $($measured.CheckRows) rows, and the limit is 20") }
               if ($measured.ContainsKey('CheckRowsInView') -and $measured.CheckRowsInView -lt 3) { $problem.Add("layout: only $($measured.CheckRowsInView) check rows are in view, and the limit is 3") }
@@ -374,23 +402,24 @@ jobs:
                   $problem.Add("layout: the banner is $($measured.BannerHeight) high in a window of $($measured.WindowHeight), and the limit is 40 percent")
               }
               if ($measured.ContainsKey('BannerTextWidth') -and $measured.BannerTextWidth -lt 300) { $problem.Add("layout: the banner text is only $($measured.BannerTextWidth) wide, and the limit is 300") }
-              if ($measured.ContainsKey('BannerButtons') -and $measured.BannerButtons -lt 1) { $problem.Add('layout: the banner has no visible button') }
-              # Blocker 4, push 1 of the unit tune. The runner is never the rig, so its first
-              # screen has the 6 buttons with no tuning button: Start anyway, Start anyway with
-              # capture tools, Re-check, Undo every change this app made, Dry run, Open log.
-              # With Apply tuning and Undo tuning it is 8. This is the check of the console
-              # line that hides the tuning buttons on a PC that is not the rig.
-              if ($measured.ContainsKey('BannerButtons') -and $measured.BannerButtons -ge 1 -and $measured.BannerButtons -ne 6) {
-                  $problem.Add("layout: the banner has $($measured.BannerButtons) buttons, and a PC that is not the rig has 6, with no tuning button")
-              }
-              if ($measured.ContainsKey('BannerButtons') -and $measured.ContainsKey('BannerButtonsInView') -and $measured.BannerButtonsInView -ne $measured.BannerButtons) {
-                  $problem.Add("layout: $($measured.BannerButtonsInView) of $($measured.BannerButtons) banner buttons are inside the window")
-              }
-              foreach ($name in 'SubtitleTrimmed', 'BannerTitleTrimmed', 'BannerTextScrolls') {
-                  if ($flag.ContainsKey($name) -and $flag[$name]) { $problem.Add("layout: $name is true, so a text is not shown in full") }
+              # Blocker 4, push 1 of the unit tune. The runner is never the rig, so its More menu has no tuning item.
+              # This is the check of the console line that hides tuning on a PC that is not the rig. The four items that
+              # must be there are the ways that the old first screen had as buttons.
+              $keys = @(if ($layout.PSObject.Properties['MoreKeys']) { $layout.MoreKeys | ForEach-Object { [string]$_ } } else { '(no field)' })
+              if ($keys.Count -eq 0 -or $keys[0] -match '^(failed|\(no field\))') { $problem.Add("layout: MoreKeys was not measured: $($keys -join ',')") }
+              else {
+                  foreach ($key in 'Details', 'DryRun', 'OpenLog', 'Undo') {
+                      if ($keys -cnotcontains $key) { $problem.Add("layout: the More menu has no $key item") }
+                  }
+                  foreach ($key in 'FixGpu', 'ApplyTuning', 'UndoTuning') {
+                      if ($keys -ccontains $key) { $problem.Add("layout: the More menu has the item $key on a PC that is not the rig") }
+                  }
               }
           }
           # layout-end
+
+          $shown = if ($null -ne $doc -and $doc.PSObject.Properties['Layout'] -and $doc.Layout.PSObject.Properties['BannerVisible']) { $doc.Layout.BannerVisible } else { 'not reported' }
+          "banner visible: $shown (the banner limits apply only when it is True)" | Out-File $text -Append
 
           '' | Out-File $text -Append
           '--- result ---' | Out-File $text -Append

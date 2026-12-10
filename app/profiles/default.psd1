@@ -120,7 +120,7 @@
             'bits'           = @{ StartType = 'Manual';           AlsoAccept = @('AutomaticDelayed', 'Disabled'); SelfSwitches = @('Manual', 'AutomaticDelayed') }
             'DoSvc'          = @{ StartType = 'AutomaticDelayed'; AlsoAccept = @('Disabled') }
             'wuauserv'       = @{ StartType = 'Manual';           AlsoAccept = @('Automatic', 'Disabled') }
-            'UsoSvc'         = @{ StartType = 'Automatic';        AlsoAccept = @('Disabled') }
+            'UsoSvc'         = @{ StartType = 'Automatic';        AlsoAccept = @('Disabled', 'AutomaticDelayed') }
             'WSearch'        = @{ StartType = 'AutomaticDelayed'; AlsoAccept = @('Disabled') }
 
             # Left OUT of the public default and gated to the named-rig profile

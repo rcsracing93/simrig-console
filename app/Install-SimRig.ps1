@@ -287,6 +287,14 @@ function New-SetupShortcut {
     }
 }
 
+function Test-SetupCanRemoveData {
+    <# True under PowerShell 7 or later. The strings file that /removedata needs says #requires -Version 7, and Setup.cmd falls back to Windows PowerShell 5.1 when pwsh is not installed. #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    return ($PSVersionTable.PSVersion.Major -ge 7)
+}
+
 function Remove-SetupInstall {
     <#
         .SYNOPSIS
@@ -304,7 +312,8 @@ function Remove-SetupInstall {
         [Parameter(Mandatory)] [bool] $AlsoRemoveData
     )
     $desktop = [System.Environment]::GetFolderPath('Desktop')
-    $marker = Join-Path -Path (Join-Path -Path $Session -ChildPath 'Logs') -ChildPath 'v4/active-session.json'
+    $removedData = ''
+    $marker =Join-Path -Path (Join-Path -Path $Session -ChildPath 'Logs') -ChildPath 'v4/active-session.json'
     $plan = Get-SimRigUninstallPlan -InstallRoot $Root -DesktopPath $desktop -DataRoot $Data `
         -SessionRoot $Session -IsSessionActive (Test-Path -LiteralPath $marker -PathType Leaf)
     if ($plan.IsRefusal) {
@@ -339,16 +348,35 @@ function Remove-SetupInstall {
         Remove-Item -LiteralPath $folder -Recurse -Force
         Write-SetupLine -Text ('Removed the program folder: {0}' -f $folder)
     }
-    if ($AlsoRemoveData) {
+    if ($AlsoRemoveData -and -not (Test-SetupCanRemoveData)) {
+        # Review P3 note: under Windows PowerShell 5.1 the strings file cannot load, and the uninstall used to stop half way. The text is
+        # here and not in the strings file for that reason: this is the one place that runs where the strings file cannot.
         Write-SetupLine -Text ''
-        Write-SetupLine -Text ('This deletes your settings, profiles, logs and every saved session under {0} and {1}.' -f $Data, $Session)
-        $answer = Read-Host -Prompt 'Type DELETE to confirm, or press Enter to keep them'
+        Write-SetupLine -Text 'The data folder was not touched: removing it needs PowerShell 7, and this Setup is running in Windows PowerShell 5.1. Install PowerShell 7, then run Setup.cmd /uninstall /removedata again.'
+    }
+    elseif ($AlsoRemoveData) {
+        Write-SetupLine -Text ''
+        # beta.2 item 3 (option A): the loop below removes the data folder only. Sessions are written
+        # under <SessionRoot>\Logs\v4 (the console's session root, default C:\SimRacer), which is a
+        # shared root and is never deleted here.
+        # The text is in the strings file. It is loaded here and not at the top: the strings file needs
+        # PowerShell 7, and the installer must start under 5.1 to install 7. /uninstall runs where the app
+        # was installed, so 7 is there (Setup.cmd prefers pwsh.exe).
+        . (Join-Path -Path $PSScriptRoot -ChildPath 'SimRig.Strings.ps1')
+        Write-SetupLine -Text ((Get-SimRigString -Key 'Setup_RemoveDataWarning') -f $Data, (Join-SimRigSettingsPath -Root $Session -Child 'Logs\v4'), $Session)
+        $answer = Read-Host -Prompt (Get-SimRigString -Key 'Setup_RemoveDataPrompt')
         if ($answer -ceq 'DELETE') {
             foreach ($folder in @($Data)) {
                 if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
+                # Never the session root (C:\SimRacer is shared) or a folder that holds it.
+                if (Test-SimRigPathHoldsPath -Outer $folder -Inner $Session) {
+                    Write-SetupLine -Text ((Get-SimRigString -Key 'Setup_NotRemovedHoldsSession') -f $folder, $Session)
+                    continue
+                }
                 if (-not $PSCmdlet.ShouldProcess($folder, 'remove the data folder')) { continue }
                 Remove-Item -LiteralPath $folder -Recurse -Force
                 Write-SetupLine -Text ('Removed the data folder: {0}' -f $folder)
+                $removedData = $folder.TrimEnd('\')
             }
         }
         else {
@@ -357,7 +385,11 @@ function Remove-SetupInstall {
     }
     Write-SetupLine -Text ''
     Write-SetupLine -Text 'Left alone:'
-    foreach ($kept in @($plan.Keep)) { Write-SetupLine -Text ('  {0}' -f $kept) }
+    foreach ($kept in @($plan.Keep)) {
+        # beta.2 item 3: after /removedata, the data folder and what is in it are not "left alone".
+        if ($removedData -and ($kept -ieq $removedData -or $kept.StartsWith($removedData + '\', [System.StringComparison]::OrdinalIgnoreCase))) { continue }
+        Write-SetupLine -Text ('  {0}' -f $kept)
+    }
     return $code.Done
 }
 

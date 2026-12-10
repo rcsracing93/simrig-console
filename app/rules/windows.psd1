@@ -265,7 +265,7 @@
             Order     = 97
             Name      = 'Defender real-time monitoring'
             Kind      = 'Defender'
-            Source    = 'Get-MpComputerStatus'
+            Source    = 'Get-MpPreference'
             Severity  = 'Fail'
             AppliesTo = @{ Profile = 'any'; Ccd = 'any'; Gpu = 'any'; Windows = 'any' }
             Provisional = $false

@@ -58,6 +58,105 @@ function Get-ProbeEmptyState {
     }
 }
 
+function Get-SimRigReadError {
+    <#
+        .SYNOPSIS
+        The ReadError note of an item state, or $null. The note is added only when a read failed
+        (beta.2 item 9), so a normal state keeps its shape and the snapshot goldens stay the same.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowNull()] [object] $State)
+    if ($null -eq $State) { return $null }
+    $prop = $State.PSObject.Properties['ReadError']
+    if ($null -eq $prop) { return $null }
+    return [string]$prop.Value
+}
+
+function ConvertTo-SimRigDefenderFact {
+    <#
+        .SYNOPSIS
+        The Defender part of the preflight facts from its item state. ReadError only when the read failed.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)] [object] $State)
+    $fact = [pscustomobject]@{ RealtimeOn = $State.RealtimeOn }
+    $err = Get-SimRigReadError -State $State
+    if ($err) { $fact | Add-Member -NotePropertyName ReadError -NotePropertyValue $err }
+    return $fact
+}
+
+function Get-SimRigOllamaApi {
+    <#
+        .SYNOPSIS
+        One GET of http://127.0.0.1:11434/api/ps, the models that Ollama holds in memory (beta.2 item 13).
+        Loopback only: nothing leaves this PC, and no query string, header or body is sent. Returns the model list
+        (possibly empty), or throws when the API does not answer within the timeout. A read: no -OutFile.
+    #>
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param([int] $TimeoutSec = 3)
+    $response = Invoke-WebRequest -Uri 'http://127.0.0.1:11434/api/ps' -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+    $doc = [string]$response.Content | ConvertFrom-Json -ErrorAction Stop
+    $list = if ($null -ne $doc -and $doc.PSObject.Properties['models']) { @($doc.models) } else { @() }
+    return , @($list | Where-Object { $null -ne $_ })
+}
+
+function Get-SimRigOllamaState {
+    <#
+        .SYNOPSIS
+        The Ollama fact for the preflight (beta.2 item 13). A process check first, so a PC without Ollama pays
+        no network call; the API is asked only when an Ollama process runs, with a 3 s timeout, and a failure is
+        Unreadable and never a hang or a throw.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([int] $TimeoutSec = 3)
+    $running = @(Get-Process -Name 'ollama', 'ollama app', 'ollama_llama_server' -ErrorAction SilentlyContinue).Count -gt 0
+    if (-not $running) { return ConvertTo-SimRigOllamaFact -ProcessRunning $false -ApiRead $false -Model @() }
+    try {
+        # One assignment, no @(): the function returns the list wrapped with a comma, and @() would nest it once more.
+        $models = Get-SimRigOllamaApi -TimeoutSec $TimeoutSec
+        return ConvertTo-SimRigOllamaFact -ProcessRunning $true -ApiRead $true -Model $models
+    }
+    catch {
+        Write-Verbose ('Ollama API not readable: {0}' -f $_.Exception.Message)
+        return ConvertTo-SimRigOllamaFact -ProcessRunning $true -ApiRead $false -Model @()
+    }
+}
+
+function Get-SimRigDefenderReadItem {
+    <#
+        .SYNOPSIS
+        The item the preflight reads Defender real-time with: the Defender quiet item when the list has
+        it, else a read-only stand-in with the same Kind (beta.2 item 9a: the item is opt-in and is not on
+        the list of a PC whose profile does not opt in, and the row is graded on every PC). Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param([AllowEmptyCollection()] [object[]] $QuietItem = @())
+    $found = @($QuietItem | Where-Object { $null -ne $_ -and $_.Kind -eq 'Defender' } | Select-Object -First 1)
+    if ($found.Count -gt 0) { return , $found }
+    return , @([pscustomobject]@{ Id = 'Defender:RealtimeMonitoring'; Kind = 'Defender'; Name = 'RealtimeMonitoring' })
+}
+
+function Test-SimRigTaskRegistered {
+    <#
+        .SYNOPSIS
+        True when the task has a key under the Task Scheduler cache in the registry. Normal users can
+        read that key even for a task that Get-ScheduledTask does not show them (beta.2 item 9c).
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)] [string] $TaskPath, [Parameter(Mandatory)] [string] $TaskName)
+    $tree = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree'
+    $rel = ($TaskPath.Trim('\') + '\' + $TaskName).Trim('\')
+    # String join, not Join-Path: Join-Path asks the provider, and the tests run where HKLM: is not a drive.
+    try { return [bool](Test-Path -LiteralPath ($tree + '\' + $rel) -ErrorAction Stop) }
+    catch { return $false }
+}
+
 function Get-SimRigItemState {
     <#
         .SYNOPSIS
@@ -65,10 +164,17 @@ function Get-SimRigItemState {
         CONTRACT.md). Used for the snapshot, the read-back and the verdict.
         Registry, Defender and Process items always have Exists=$true: their
         "missing" cases are KeyExists/ValueExists and Running.
+        -ForPreflight: a task that Get-ScheduledTask does not return is looked up in the registry
+        cache, so the preflight can say "protected" instead of "not installed". Only the preflight
+        passes it. The snapshot, the read-back and the verdict do not: a failed read must never
+        become a task that a plan step writes (review P3 fix 1).
     #>
     [CmdletBinding()]
     [OutputType([object[]])]
-    param([Parameter(Mandatory)] [object[]] $QuietItem)
+    param(
+        [Parameter(Mandatory)] [object[]] $QuietItem,
+        [switch] $ForPreflight
+    )
 
     # v4.0.4: one Win32_Service query and one Get-ScheduledTask call for the whole
     # list. One query per item took 18-36 s on the rig (2026-09-19). Each batch
@@ -112,6 +218,13 @@ function Get-SimRigItemState {
                     $s.Enabled = [bool]$task.Settings.Enabled
                     $s.TaskState = [string]$task.State
                 }
+                elseif ($ForPreflight -and (Test-SimRigTaskRegistered -TaskPath $qi.Path -TaskName $qi.Name)) {
+                    # beta.2 item 9c: an unelevated Get-ScheduledTask leaves out the tasks that Windows
+                    # protects (UpdateOrchestrator Schedule Work, 2026-11-29 rig: "not installed").
+                    # The task is there; its state is not readable here. Exists with Enabled $null.
+                    $s.Exists = $true
+                    $s | Add-Member -NotePropertyName ReadError -NotePropertyValue 'protected' -Force
+                }
             }
             'Registry' {
                 $s.Exists = $true
@@ -132,7 +245,9 @@ function Get-SimRigItemState {
                     $s.RealtimeOn = -not [bool]$mp.DisableRealtimeMonitoring
                 }
                 catch {
+                    # beta.2 item 9a: the error text goes to the row Detail, not only to Verbose.
                     Write-Verbose ("Defender state not readable: {0}" -f $_.Exception.Message)
+                    $s | Add-Member -NotePropertyName ReadError -NotePropertyValue ([string]$_.Exception.Message) -Force
                 }
             }
             'Process' {
@@ -433,9 +548,15 @@ function Get-SimRigEventRecord {
     return @{ Service = $svc; Task = $task }
 }
 
-function Test-SimRigTaskLogEnabled {
+function Get-SimRigTaskLogState {
+    <#
+        .SYNOPSIS
+        Whether the TaskScheduler/Operational log is on: $true, $false, or $null when it cannot be
+        read. beta.2 item 1: the snapshot saves this, so a read failure must not look like "off" (a
+        restore would then turn the log off).
+    #>
     [CmdletBinding()]
-    [OutputType([bool])]
+    [OutputType([object])]
     param()
     try {
         $log = Get-WinEvent -ListLog 'Microsoft-Windows-TaskScheduler/Operational' -ErrorAction Stop
@@ -443,8 +564,46 @@ function Test-SimRigTaskLogEnabled {
     }
     catch {
         Write-Verbose ("Task log state not readable: {0}" -f $_.Exception.Message)
-        return $false
+        return $null
     }
+}
+
+function Test-SimRigTaskLogEnabled {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    return ((Get-SimRigTaskLogState) -eq $true)
+}
+
+# Moved here from SimRig.Actions.ps1 (RIG-RESULT-P8 2026-12-01 blocker 1): the beta.2 rig test calls it and does not load Actions. It reads the machine
+# (PATH and Test-Path), so it belongs in the Probe and not in the pure engine part next to Get-SimRigXperfCandidatePath.
+function Resolve-XperfPath {
+    <#
+        Where xperf is on this machine, or $null. PATH first, then the known
+        install locations from the engine. On the rig it is NOT on the PATH and
+        NOT under Program Files (x86), which cost an evening to find out.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    $onPath = Get-Command -Name 'xperf' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($onPath) { return $onPath.Source }
+    # Assign, then wrap. Wrapping the call itself hands this loop ONE item that
+    # is the whole candidate array: Test-Path then returns an array of booleans,
+    # an array of more than one element is true in an if, and the function
+    # returns the array instead of a path. Caught by A-LINT-02 the moment it was
+    # written, which is the second time that guard has paid for itself today.
+    # Machine-wide locations only. A-LINT-07 (flag 4) forbids this elevated child
+    # reading a per-user value of its own, and it is right to: $env:USERPROFILE
+    # here is whoever typed the administrator credentials at the prompt, not the
+    # racer, so a UIforETW copy in the racer's Downloads would be invisible and
+    # an administrator's would be found instead. If the portable copy ever needs
+    # to be used, the unelevated console passes its path in.
+    $candidateList = Get-SimRigXperfCandidatePath -ProgramFiles $env:ProgramFiles -ProgramFilesX86 ${env:ProgramFiles(x86)}
+    foreach ($candidate in @($candidateList)) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    return $null
 }
 
 function Test-SimRigAdmin {
@@ -541,8 +700,14 @@ function Get-SimRigPreflightFact {
 
     $serviceItems = @($QuietItem | Where-Object { $_.Kind -eq 'Service' })
     $taskItems = @($QuietItem | Where-Object { $_.Kind -eq 'Task' })
-    $defItem = @($QuietItem | Where-Object { $_.Kind -eq 'Defender' })
-    $defState = if ($defItem.Count -gt 0) { (Get-SimRigItemState -QuietItem $defItem)[0] } else { $null }
+    # beta.2 item 9a: the preflight grades Defender real-time on every PC (rule W-DEFENDER, AppliesTo any),
+    # but the Defender quiet item is opt-in (DefenderOptIn) and is filtered out of the list on a PC whose
+    # profile does not opt in. Then no read was made, Defender was $null, and the row said "not readable":
+    # the rig on 2026-10-23 and 2026-11-05, when it ran with the default profile. Reading is not changing,
+    # so the read is made whether or not the item is on the list.
+    # Assign, then use: Get-SimRigDefenderReadItem returns the comma form (A-LINT-02).
+    $defReadItem = Get-SimRigDefenderReadItem -QuietItem $QuietItem
+    $defState = (Get-SimRigItemState -QuietItem $defReadItem)[0]
 
     return @{
         GpuAffinity         = Get-SimRigGpuAffinity -VendorId $KnownGood.GpuSteering.VendorId
@@ -550,7 +715,7 @@ function Get-SimRigPreflightFact {
         PowerScheme         = Get-SimRigPowerScheme
         TimerResolutionMs   = Get-SimRigTimerResolution
         Services            = if ($serviceItems.Count) { Get-SimRigItemState -QuietItem $serviceItems } else { @() }
-        Tasks               = if ($taskItems.Count) { Get-SimRigItemState -QuietItem $taskItems } else { @() }
+        Tasks               = if ($taskItems.Count) { Get-SimRigItemState -QuietItem $taskItems -ForPreflight } else { @() }
         Ini                 = $ini
         Volumes             = $volumes
         IRacingInstallDrive = $IRacingInstallDir.Substring(0, 1)
@@ -560,7 +725,8 @@ function Get-SimRigPreflightFact {
         VersionsText        = Read-SimRigTextFile -Path (Join-Path $ScriptDir 'VERSIONS.md')
         Overlay             = $overlay
         PendingReboot       = Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
-        Defender            = if ($null -ne $defState) { [pscustomobject]@{ RealtimeOn = $defState.RealtimeOn } } else { $null }
+        Defender            = if ($null -ne $defState) { ConvertTo-SimRigDefenderFact -State $defState } else { $null }
+        Ollama              = Get-SimRigOllamaState
     }
 }
 
@@ -632,7 +798,7 @@ function Start-SimRigBackgroundCall {
     <#
         Dot-sources -ScriptFile into a new runspace and calls -Command with
         -Parameter there. Returns a handle for Test-/Receive-SimRigBackgroundCall.
-        Only reads belong here: the runspace runs unelevated, like the console.
+        Reads belong here, and the copy of a session to the share (Copy-SimRigSessionToShare, beta.2 item 10): the runspace runs unelevated, like the console, and never changes Windows.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -676,7 +842,11 @@ function Receive-SimRigBackgroundCall {
         if ($out.Count -eq 0) { return $null }
         $last = $out[$out.Count - 1]
         if ($null -eq $last) { return $null }
-        return $last.PSObject.BaseObject
+        # RIG-RESULT-P8 blocker 1: the base object of a [pscustomobject] is the bare PSCustomObject type with no properties, so every
+        # result of that kind (the machine reading, the share copy) lost its properties here. Only a real wrapper is unwrapped.
+        $base = $last.PSObject.BaseObject
+        if ($base -is [System.Management.Automation.PSCustomObject]) { return $last }
+        return $base
     }
     catch {
         $inner = $_.Exception
@@ -805,6 +975,125 @@ function Get-SimRigProfileDocument {
     }
 }
 
+function Get-SimRigCpuBlock {
+    <#
+        .SYNOPSIS
+        The CPU part of a machine reading, derived from one raw CPU reading and the steering target of a profile
+        (beta.2 item 15). Pure: it reads nothing. A failure is Failed = $true with the note, never a throw.
+
+        .DESCRIPTION
+        Before beta.2 the whole machine reading ran twice, only because the steering target (a profile value)
+        is needed to grade the CPU, and the profile is chosen from the first reading. The raw CPU reading does
+        not change between the two, so the second pass only needs this function and the first raw reading.
+
+        .OUTPUTS
+        [pscustomobject] Cpu, CpuSteering, Confidence (ordered), ConfidenceReason (ordered), Note (string[]), Failed (bool).
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([AllowNull()] $Reading, [AllowNull()] $ProfileValues)
+
+    $confidence = [ordered]@{}
+    $confidenceReason = [ordered]@{}
+    $note = [System.Collections.Generic.List[string]]::new()
+    try {
+        # The single-CCD steering target is a profile value and discovery never
+        # synthesizes one (CONTRACT.md). Passing it in is what makes the mask check
+        # possible; without it the target stays $null at Confidence Unknown.
+        $target = $null
+        if ($null -ne $ProfileValues) {
+            $steer = Get-KnownGoodField -Entry $ProfileValues -Name 'GpuSteering'
+            if ($null -ne $steer) {
+                $default = Get-KnownGoodField -Entry $steer -Name 'Default'
+                if ($null -ne $default) { $target = Get-KnownGoodField -Entry $default -Name 'Cpu' }
+            }
+        }
+        $topology = if ($null -ne $target) { Get-CpuTopology -Reading $Reading -ProfileTargetCpu $target } else { Get-CpuTopology -Reading $Reading }
+        $topConfidence = Get-KnownGoodField -Entry $topology -Name 'Confidence'
+        if ($null -ne $topConfidence) { foreach ($key in @($topConfidence.Keys)) { $confidence[$key] = $topConfidence[$key] } }
+        $topReason = Get-KnownGoodField -Entry $topology -Name 'ConfidenceReason'
+        if ($null -ne $topReason) { foreach ($key in @($topReason.Keys)) { $confidenceReason[$key] = $topReason[$key] } }
+        foreach ($n in @(Get-KnownGoodField -Entry $topology -Name 'Note')) { if ($n) { $note.Add([string]$n) } }
+        return [pscustomobject]@{
+            Cpu = (Get-KnownGoodField -Entry $topology -Name 'Cpu'); CpuSteering = (Get-KnownGoodField -Entry $topology -Name 'CpuSteering')
+            Confidence = $confidence; ConfidenceReason = $confidenceReason; Note = @($note.ToArray()); Failed = $false
+        }
+    }
+    catch {
+        return Get-SimRigCpuBlockFailure -Message $_.Exception.Message
+    }
+}
+
+function Get-SimRigCpuBlockFailure {
+    <# The CPU block of a CPU that could not be read: nothing, and the one note that says why. Pure. #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([AllowNull()] [string] $Message)
+    return [pscustomobject]@{
+        Cpu = $null; CpuSteering = $null
+        Confidence = [ordered]@{}; ConfidenceReason = [ordered]@{}
+        Note = @(('The CPU topology could not be read: {0}' -f ([string]$Message -replace '\s+', ' ').Trim())); Failed = $true
+    }
+}
+
+function Join-SimRigMachineReading {
+    <#
+        .SYNOPSIS
+        Puts the CPU block and the rest of a machine reading together, in the order the reading always had: the CPU
+        first, then the other blocks (a later block overwrites a key of an earlier one, as it did when one function
+        filled one list). Pure. One function for the first reading and for the re-derived one, so they cannot differ.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)] $CpuBlock, [Parameter(Mandatory)] $Rest, [AllowNull()] $CpuRaw)
+
+    $confidence = [ordered]@{}
+    foreach ($k in @($CpuBlock.Confidence.Keys)) { $confidence[$k] = $CpuBlock.Confidence[$k] }
+    foreach ($k in @($Rest.Confidence.Keys)) { $confidence[$k] = $Rest.Confidence[$k] }
+    $reason = [ordered]@{}
+    foreach ($k in @($CpuBlock.ConfidenceReason.Keys)) { $reason[$k] = $CpuBlock.ConfidenceReason[$k] }
+    foreach ($k in @($Rest.ConfidenceReason.Keys)) { $reason[$k] = $Rest.ConfidenceReason[$k] }
+    $unavailable = [System.Collections.Generic.List[string]]::new()
+    if ($CpuBlock.Failed) { $unavailable.Add('Cpu') }
+    foreach ($u in @($Rest.Unavailable)) { $unavailable.Add([string]$u) }
+    $note = @(@($CpuBlock.Note) + @($Rest.Note))
+    return [pscustomobject]@{
+        Cpu                = $CpuBlock.Cpu
+        CpuSteering        = $CpuBlock.CpuSteering
+        Gpu                = $Rest.Gpu
+        Windows            = $Rest.Windows
+        Display            = $Rest.Display
+        IRacing            = $Rest.IRacing
+        NetworkAdapter     = $Rest.NetworkAdapter
+        BluetoothConnected = $Rest.BluetoothConnected
+        Confidence         = $confidence
+        ConfidenceReason   = $reason
+        Unavailable        = @($unavailable.ToArray())
+        Note               = $note
+        # What a second look needs, so that it reads nothing again (beta.2 item 15).
+        CpuRaw             = $CpuRaw
+        Rest               = $Rest
+    }
+}
+
+function Update-SimRigMachineReadingTarget {
+    <#
+        .SYNOPSIS
+        The machine reading again, with the steering target of the profile, and no new read of the PC (beta.2 item
+        15). Returns a reading with the same shape as Get-SimRigMachineReading: the CPU block is derived again from
+        the raw CPU reading of the first pass, and every other block is the first pass's. A reading that has no raw
+        CPU reading or no rest (an older or a stand-in reading) is returned as it is.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)] $Reading, [AllowNull()] $ProfileValues)
+
+    $hasRaw = $null -ne $Reading.PSObject.Properties['CpuRaw'] -and $null -ne $Reading.PSObject.Properties['Rest']
+    if (-not $hasRaw -or $null -eq $Reading.Rest) { return $Reading }
+    $cpuBlock = if ($null -eq $Reading.CpuRaw) { Get-SimRigCpuBlockFailure -Message 'the CPU reading is not there' } else { Get-SimRigCpuBlock -Reading $Reading.CpuRaw -ProfileValues $ProfileValues }
+    return Join-SimRigMachineReading -CpuBlock $cpuBlock -Rest $Reading.Rest -CpuRaw $Reading.CpuRaw
+}
+
 function Get-SimRigMachineReading {
     <#
         .SYNOPSIS
@@ -853,39 +1142,23 @@ function Get-SimRigMachineReading {
         [AllowNull()] $Settings
     )
 
+    # The CPU is its own block (Get-SimRigCpuBlock), joined first at the end, so that a second look with the
+    # steering target of the profile needs no second read of the PC (beta.2 item 15). The lists below are for
+    # the other blocks.
     $unavailable = [System.Collections.Generic.List[string]]::new()
     $note = [System.Collections.Generic.List[string]]::new()
     $confidence = [ordered]@{}
     $confidenceReason = [ordered]@{}
 
     # --- CPU topology and the steering target ------------------------------
+    $cpuRaw = $null
     $cpuBlock = $null
-    $steerBlock = $null
     try {
-        $reading = if ($IncludeBuffer) { Get-CpuTopologyReading -IncludeBuffer -CaptureTakenAt (Get-Date) } else { Get-CpuTopologyReading }
-        # The single-CCD steering target is a profile value and discovery never
-        # synthesizes one (CONTRACT.md). Passing it in is what makes the mask check
-        # possible; without it the target stays $null at Confidence Unknown.
-        $target = $null
-        if ($null -ne $ProfileValues) {
-            $steer = Get-KnownGoodField -Entry $ProfileValues -Name 'GpuSteering'
-            if ($null -ne $steer) {
-                $default = Get-KnownGoodField -Entry $steer -Name 'Default'
-                if ($null -ne $default) { $target = Get-KnownGoodField -Entry $default -Name 'Cpu' }
-            }
-        }
-        $topology = if ($null -ne $target) { Get-CpuTopology -Reading $reading -ProfileTargetCpu $target } else { Get-CpuTopology -Reading $reading }
-        $cpuBlock = Get-KnownGoodField -Entry $topology -Name 'Cpu'
-        $steerBlock = Get-KnownGoodField -Entry $topology -Name 'CpuSteering'
-        $topConfidence = Get-KnownGoodField -Entry $topology -Name 'Confidence'
-        if ($null -ne $topConfidence) { foreach ($key in @($topConfidence.Keys)) { $confidence[$key] = $topConfidence[$key] } }
-        $topReason = Get-KnownGoodField -Entry $topology -Name 'ConfidenceReason'
-        if ($null -ne $topReason) { foreach ($key in @($topReason.Keys)) { $confidenceReason[$key] = $topReason[$key] } }
-        foreach ($n in @(Get-KnownGoodField -Entry $topology -Name 'Note')) { if ($n) { $note.Add([string]$n) } }
+        $cpuRaw = if ($IncludeBuffer) { Get-CpuTopologyReading -IncludeBuffer -CaptureTakenAt (Get-Date) } else { Get-CpuTopologyReading }
+        $cpuBlock = Get-SimRigCpuBlock -Reading $cpuRaw -ProfileValues $ProfileValues
     }
     catch {
-        $unavailable.Add('Cpu')
-        $note.Add(('The CPU topology could not be read: {0}' -f ($_.Exception.Message -replace '\s+', ' ').Trim()))
+        $cpuBlock = Get-SimRigCpuBlockFailure -Message $_.Exception.Message
     }
 
     # --- GPU functions and their steering policy ---------------------------
@@ -1008,9 +1281,7 @@ function Get-SimRigMachineReading {
     $confidence['BluetoothConnected'] = [string]$btResult.Confidence
     $confidenceReason['BluetoothConnected'] = [string]$btResult.Reason
 
-    return [pscustomobject]@{
-        Cpu                = $cpuBlock
-        CpuSteering        = $steerBlock
+    $rest = [pscustomobject]@{
         Gpu                = $gpuBlock
         Windows            = $windowsBlock
         Display            = $displayBlock
@@ -1022,6 +1293,7 @@ function Get-SimRigMachineReading {
         Unavailable        = @($unavailable.ToArray())
         Note               = @($note.ToArray())
     }
+    return Join-SimRigMachineReading -CpuBlock $cpuBlock -Rest $rest -CpuRaw $cpuRaw
 }
 
 function Get-SimRigMachineContext {
@@ -1037,8 +1309,9 @@ function Get-SimRigMachineContext {
         filter that is only in the window is not a filter: the process that writes
         decides, and it decides with this function and not with a copy.
 
-        Two readings, because neither can be skipped: the profile is selected from the
-        first, and the second gets the steering target of that profile.
+        One reading of the PC (beta.2 item 15). The profile is selected from it, and the
+        CPU block is then derived again with the steering target of that profile, from the
+        raw CPU reading, with no second read of the PC.
 
         A reading that fails is $null and is named in Unavailable. Test-RuleApplies
         reads a field that was not read as "matches 'any' only", so an item that asks
@@ -1069,7 +1342,9 @@ function Get-SimRigMachineContext {
     $values = $null
     if ($null -ne $rigProfile) {
         $values = Get-KnownGoodField -Entry $rigProfile -Name 'Values'
-        $reading = Get-SimRigMachineReading -ProfileValues $values -Settings $Settings
+        # beta.2 item 15: the PC is read once. The second look only derives the CPU block again with the steering
+        # target of the profile, from the raw CPU reading of the first.
+        $reading = Update-SimRigMachineReadingTarget -Reading $reading -ProfileValues $values
     }
 
     $machine = Build-MachineProfile -TakenAt (Get-Date) -MachineName $MachineName `

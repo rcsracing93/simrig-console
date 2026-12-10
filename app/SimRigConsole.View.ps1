@@ -91,6 +91,9 @@ $script:ConsoleXaml = @'
                 <DataTrigger Binding="{Binding Severity}" Value="Note">
                     <Setter Property="Background" Value="{DynamicResource SystemFillColorCautionBackgroundBrush}" />
                 </DataTrigger>
+                <DataTrigger Binding="{Binding Severity}" Value="Warn">
+                    <Setter Property="Background" Value="{DynamicResource SystemFillColorCautionBackgroundBrush}" />
+                </DataTrigger>
                 <DataTrigger Binding="{Binding Severity}" Value="Info">
                     <Setter Property="Background" Value="{DynamicResource SystemFillColorAttentionBackgroundBrush}" />
                 </DataTrigger>
@@ -157,7 +160,7 @@ $script:ConsoleXaml = @'
                     <StackPanel Grid.Column="0" VerticalAlignment="Center">
                         <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold"
                                    Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
-                        <TextBlock Text="{Binding Detail}" FontSize="12"
+                        <TextBlock Text="{Binding Detail}" FontSize="12" TextWrapping="Wrap"
                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     </StackPanel>
                     <TextBlock Grid.Column="1" Text="{Binding Value}" Style="{StaticResource MonoTextStyle}"
@@ -202,6 +205,73 @@ $script:ConsoleXaml = @'
             </Grid>
         </DataTemplate>
 
+        <!-- Design C (beta.2 P5): the one main button is a dark pill that follows the theme (the primary text colour
+             as its fill, the solid page colour as its text), the secondary actions are plain links, and the Windows-state
+             button of the status bar is a small outlined pill.
+             RIG-RESULT-P8 (2026-12-01) finding 4: the text was the CARD colour, which is a translucent white (70 percent): over the near-black pill
+             it came out as grey 185 on 27 (8.8 to 1; the design C reference has white on 1C1917, 17 to 1). The solid page colour has no alpha:
+             about 243 on 27 in the light theme (15.6 to 1), and the dark text on the light pill in the dark theme. -->
+        <Style x:Key="MainButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource SolidBackgroundFillColorBaseBrush}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="30"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.85" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.4" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="LinkButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentFillColorDefaultBrush}" />
+            <Setter Property="FontSize" Value="15" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" Padding="4,2">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Opacity" Value="0.7" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PillButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" CornerRadius="14" Padding="10,4"
+                                BorderThickness="1" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
     </Window.Resources>
 
     <Grid>
@@ -219,8 +289,9 @@ $script:ConsoleXaml = @'
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <StackPanel Grid.Column="0">
+            <StackPanel Grid.Column="0" Visibility="Collapsed">
                 <TextBlock x:Name="TxtTitle" Text="SimRig Console" FontSize="28" FontWeight="SemiBold"
                            Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                 <!-- RF-3c. One line. A subtitle that does not fit ends with "..." and is
@@ -229,16 +300,18 @@ $script:ConsoleXaml = @'
                 <TextBlock x:Name="TxtSubtitle" FontSize="13" TextTrimming="CharacterEllipsis"
                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
             </StackPanel>
-            <StackPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top">
+            <StackPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,0,16,0">
                 <TextBlock x:Name="TxtRig" FontSize="12" HorizontalAlignment="Right"
                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                 <TextBlock x:Name="TxtSession" FontSize="12" HorizontalAlignment="Right"
                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
             </StackPanel>
+            <Button x:Name="BtnMore" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Top"
+                    Style="{StaticResource LinkButtonStyle}" Margin="0,0,-4,0" />
         </Grid>
 
         <!-- Stepper -->
-        <UniformGrid Grid.Row="1" Rows="1" Columns="5" Margin="0,0,0,14">
+        <UniformGrid Grid.Row="1" Rows="1" Columns="5" Margin="0,0,0,14" Visibility="Collapsed">
             <Border x:Name="Step1" BorderThickness="0" Margin="0,0,4,0">
                 <Grid>
                     <Grid.RowDefinitions>
@@ -325,7 +398,7 @@ $script:ConsoleXaml = @'
              wrapped to a column 7511.9 high, and the row of the check list got no
              height. Now the text has the full width of the banner, and the WrapPanel
              is in the "*" column, so it has a width limit and wraps. -->
-        <Border x:Name="Banner" Grid.Row="2" CornerRadius="4" Padding="14,12" Margin="0,0,0,14"
+        <Border x:Name="Banner" Grid.Row="2" CornerRadius="4" Padding="14,12" Margin="0,0,0,14" Visibility="Collapsed"
                 Background="{DynamicResource SystemFillColorAttentionBackgroundBrush}">
             <Grid>
                 <Grid.ColumnDefinitions>
@@ -359,7 +432,7 @@ $script:ConsoleXaml = @'
                      do not touch (the rig has 9 buttons with a GPU steering failure, and
                      they wrap). The panel takes the 3 off at its top and its bottom, so a
                      banner with one line of buttons has the height of before. -->
-                <WrapPanel Grid.Column="1" Grid.Row="1" Margin="-4,7,0,-3" HorizontalAlignment="Left">
+                <WrapPanel Grid.Column="1" Grid.Row="1" Margin="-4,7,0,-3" HorizontalAlignment="Left" Visibility="Collapsed">
                     <!-- Order: primary first, then secondary, then the two that are
                          always last (Dry run, Open log). One accent per mode is set at
                          run time by Show-ButtonSet, so no accent style is set here.
@@ -382,6 +455,10 @@ $script:ConsoleXaml = @'
                             ContentTemplate="{StaticResource ShieldContentTemplate}" />
                     <Button x:Name="BtnFix" Content="Fix" Margin="4,3"
                             ContentTemplate="{StaticResource ShieldContentTemplate}" />
+                    <Button x:Name="BtnRaceAnyway" Content="Race anyway" Margin="4,3"
+                            ContentTemplate="{StaticResource ShieldContentTemplate}" />
+                    <Button x:Name="BtnQuietAgain" Content="Quiet again" Margin="4,3"
+                            ContentTemplate="{StaticResource ShieldContentTemplate}" />
                     <Button x:Name="BtnApplyTuning" Content="Apply tuning" Margin="4,3"
                             AutomationProperties.Name="Apply tuning"
                             ContentTemplate="{StaticResource ShieldContentTemplate}" />
@@ -399,8 +476,115 @@ $script:ConsoleXaml = @'
             </Grid>
         </Border>
 
-        <!-- Body: two columns -->
+        <!-- Stage (design C): the ring, the title, the one line, the note, the one main button, the links, the options -->
         <Grid Grid.Row="3">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel x:Name="MainStage" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="760" Margin="0,6">
+                    <Grid Width="168" Height="168" HorizontalAlignment="Center" Margin="0,0,0,14">
+                        <Ellipse Width="152" Height="152" StrokeThickness="10"
+                                 Stroke="{DynamicResource ControlStrokeColorDefaultBrush}" />
+                        <Ellipse x:Name="RingArc" Width="152" Height="152" StrokeThickness="10"
+                                 StrokeDashCap="Round" RenderTransformOrigin="0.5,0.5"
+                                 Stroke="{DynamicResource SystemFillColorSuccessBrush}">
+                            <Ellipse.RenderTransform>
+                                <RotateTransform Angle="-90" />
+                            </Ellipse.RenderTransform>
+                        </Ellipse>
+                        <TextBlock x:Name="TxtRingCenter" FontSize="64" FontWeight="Bold"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                    </Grid>
+                    <TextBlock x:Name="TxtMainTitle" FontSize="40" FontWeight="Bold" TextAlignment="Center"
+                               TextWrapping="Wrap" HorizontalAlignment="Center" Margin="0,0,0,8"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                    <TextBlock x:Name="TxtMainLine" FontSize="17" TextAlignment="Center" TextWrapping="Wrap"
+                               MaxWidth="620" HorizontalAlignment="Center" Margin="0,0,0,14"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    <Border x:Name="NoteBox" Visibility="Collapsed" CornerRadius="10" Padding="20,12" MaxWidth="620"
+                            Margin="0,0,0,14" HorizontalAlignment="Center" BorderThickness="1"
+                            BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
+                        <StackPanel HorizontalAlignment="Center">
+                            <TextBlock x:Name="TxtNote" FontSize="15" TextWrapping="Wrap" TextAlignment="Center"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                            <Button x:Name="BtnNoteDetails" Style="{StaticResource LinkButtonStyle}"
+                                    HorizontalAlignment="Center" Margin="0,4,0,0" />
+                        </StackPanel>
+                    </Border>
+                    <Button x:Name="BtnMain" Style="{StaticResource MainButtonStyle}" Height="60" MinWidth="380"
+                            FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,6,0,12"
+                            Padding="32,0" />
+                    <StackPanel x:Name="LinkRow" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,12">
+                        <Button x:Name="BtnLink1" Style="{StaticResource LinkButtonStyle}" Margin="12,0" />
+                        <Button x:Name="BtnLink2" Style="{StaticResource LinkButtonStyle}" Margin="12,0" />
+                    </StackPanel>
+                    <StackPanel x:Name="OptionsPanel" HorizontalAlignment="Center">
+                        <TextBlock x:Name="TxtHint" FontSize="14" TextAlignment="Center" Margin="0,0,0,8"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                            <CheckBox x:Name="ChkTools" Margin="12,0" />
+                            <CheckBox x:Name="ChkTrace" Margin="12,0" />
+                        </StackPanel>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- Status bar (design C): the four steps on the left, the Windows state and three short items on the right -->
+        <Border x:Name="StatusBar" Grid.Row="4" Margin="0,10,0,0" Padding="14,0" Height="44" CornerRadius="6" BorderThickness="1"
+                BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="BarStep0" FontSize="13" Margin="0,0,18,0" />
+                    <TextBlock x:Name="BarStep1" FontSize="13" Margin="0,0,18,0" />
+                    <TextBlock x:Name="BarStep2" FontSize="13" Margin="0,0,18,0" />
+                    <TextBlock x:Name="BarStep3" FontSize="13" Margin="0,0,18,0" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button x:Name="BtnBarPill" Style="{StaticResource PillButtonStyle}">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse x:Name="BarDot" Width="8" Height="8" Margin="0,0,6,0" VerticalAlignment="Center"
+                                     Fill="{DynamicResource SystemFillColorSuccessBrush}" />
+                            <TextBlock x:Name="BarPillText" FontSize="13" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <TextBlock x:Name="BarItem1" FontSize="13" Margin="18,0,0,0" VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    <TextBlock x:Name="BarItem2" FontSize="13" Margin="18,0,0,0" VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    <TextBlock x:Name="BarItem3" FontSize="13" Margin="18,0,0,0" VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+            </Grid>
+        </Border>
+        <!-- The old status line stays in the tree, and is not shown: Show-StatusLine still writes to it. -->
+        <Grid Grid.Row="4" Visibility="Collapsed">
+            <TextBlock x:Name="TxtStatusLeft" FontSize="12" />
+            <TextBlock x:Name="TxtStatusRight" FontSize="12" HorizontalAlignment="Right" />
+        </Grid>
+
+    </Grid>
+
+        <!-- Details (design C): the check list, the session list and the timeline, opened by Show details or More -->
+        <Border x:Name="DetailsOverlay" Visibility="Collapsed" Panel.ZIndex="10" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                Padding="24,12,24,22" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid Grid.Row="0" Margin="0,0,0,12">
+                    <TextBlock x:Name="TxtDetailsTitle" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                    <Button x:Name="BtnDetailsAll" Style="{StaticResource LinkButtonStyle}" HorizontalAlignment="Right" Margin="0,0,96,0" />
+                    <Button x:Name="BtnDetailsClose" HorizontalAlignment="Right" />
+                </Grid>
+        <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="1.4*" />
                 <ColumnDefinition Width="12" />
@@ -431,23 +615,52 @@ $script:ConsoleXaml = @'
                 </ScrollViewer>
             </Border>
         </Grid>
+            </Grid>
+        </Border>
 
-        <!-- Status bar -->
-        <Grid Grid.Row="4" Margin="0,14,0,0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <TextBlock x:Name="TxtStatusLeft" Grid.Column="0" FontSize="12"
-                       Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
-            <TextBlock x:Name="TxtStatusRight" Grid.Column="1" FontSize="12" HorizontalAlignment="Right"
-                       Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
+        <!-- What SimRig changes (design C): a panel that comes in from the right over a dim background -->
+        <Grid x:Name="PanelOverlay" Visibility="Collapsed" Panel.ZIndex="11" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+            <Border Background="{DynamicResource TextFillColorPrimaryBrush}" Opacity="0.28" />
+            <Border HorizontalAlignment="Right" Width="460" Padding="26,24" BorderThickness="1,0,0,0"
+                    BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                    Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" Margin="0,0,0,14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock x:Name="TxtPanelTitle" FontSize="20" FontWeight="Bold"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                            <TextBlock x:Name="TxtPanelIntro" FontSize="14" TextWrapping="Wrap" Margin="0,4,0,0"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                        <Button x:Name="BtnPanelClose" Grid.Column="1" VerticalAlignment="Top" Margin="12,0,0,0" />
+                    </Grid>
+                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel x:Name="PanelGroups" />
+                    </ScrollViewer>
+                    <Grid Grid.Row="2" Margin="0,12,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="BtnPanelShowAll" Grid.Column="0" Style="{StaticResource LinkButtonStyle}" />
+                        <TextBlock x:Name="TxtPanelFoot" Grid.Column="1" FontSize="13" TextAlignment="Right" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    </Grid>
+                </Grid>
+            </Border>
         </Grid>
 
-    </Grid>
-
         <!-- Apply tuning: second confirmation (flag 7) -->
-        <Border x:Name="TuningConfirmDialog" Visibility="Collapsed"
+        <Border x:Name="TuningConfirmDialog" Visibility="Collapsed" Panel.ZIndex="12"
                 HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
             <Border Style="{StaticResource CardBorderStyle}" MaxWidth="480"
                     HorizontalAlignment="Center" VerticalAlignment="Center" Padding="20">
@@ -472,7 +685,7 @@ $script:ConsoleXaml = @'
         </Border>
 
         <!-- v4.2 screens: First run, My PC, Gaps, Score, Share, About -->
-        <Grid x:Name="ScreenFirstRun" Visibility="Collapsed">
+        <Grid x:Name="ScreenFirstRun" Visibility="Collapsed" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" Margin="24,4,24,76">
             <Border Style="{StaticResource CardBorderStyle}" MaxWidth="640"
                     HorizontalAlignment="Center" VerticalAlignment="Center" Padding="20">
                 <StackPanel>
@@ -489,6 +702,8 @@ $script:ConsoleXaml = @'
                     <TextBlock x:Name="TxtFirstRunSessionLabel" FontSize="12" Margin="0,14,0,0"
                                Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     <TextBlock x:Name="TxtFirstRunSessionPath" FontSize="12" Style="{StaticResource MonoTextStyle}" />
+                    <TextBlock x:Name="TxtFirstRunFolderNote" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     <WrapPanel Margin="0,16,0,0">
                         <Button x:Name="BtnFirstRunChangeFolder" Margin="0,0,8,0" />
                         <Button x:Name="BtnFirstRunDryRun" Margin="0,0,8,0" />
@@ -499,7 +714,8 @@ $script:ConsoleXaml = @'
             </Border>
         </Grid>
 
-        <Grid x:Name="ScreenMyPc" Visibility="Collapsed">
+        <Grid x:Name="ScreenMyPc" Visibility="Collapsed" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" Margin="24,4,24,76">
+            <Button x:Name="BtnBackMyPc" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,16,0" Panel.ZIndex="5" />
             <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel Margin="16">
                     <TextBlock x:Name="TxtMyPcTitle" FontSize="18" FontWeight="SemiBold"
@@ -548,7 +764,8 @@ $script:ConsoleXaml = @'
             </ScrollViewer>
         </Grid>
 
-        <Grid x:Name="ScreenGaps" Visibility="Collapsed">
+        <Grid x:Name="ScreenGaps" Visibility="Collapsed" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" Margin="24,4,24,76">
+            <Button x:Name="BtnBackGaps" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,16,0" Panel.ZIndex="5" />
             <DockPanel Margin="16">
                 <TextBlock x:Name="TxtGapsTitle" DockPanel.Dock="Top" FontSize="18" FontWeight="SemiBold"
                            Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
@@ -562,7 +779,8 @@ $script:ConsoleXaml = @'
             </DockPanel>
         </Grid>
 
-        <Grid x:Name="ScreenScore" Visibility="Collapsed">
+        <Grid x:Name="ScreenScore" Visibility="Collapsed" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" Margin="24,4,24,76">
+            <Button x:Name="BtnBackScore" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,16,0" Panel.ZIndex="5" />
             <StackPanel Margin="16">
                 <TextBlock x:Name="TxtScoreTitle" FontSize="18" FontWeight="SemiBold"
                            Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
@@ -575,13 +793,13 @@ $script:ConsoleXaml = @'
                         <TextBlock x:Name="TxtScoreBeforeTitle" FontSize="13" FontWeight="SemiBold"
                                    Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                         <ItemsControl x:Name="ScoreBeforeCard" ItemTemplate="{StaticResource CheckRowTemplate}" />
-                        <Button x:Name="BtnCaptureBefore" Margin="0,8,0,0" HorizontalAlignment="Left" />
+                        <Button x:Name="BtnCaptureBefore" Visibility="Collapsed" Margin="0,8,0,0" HorizontalAlignment="Left" />
                     </StackPanel>
                     <StackPanel Grid.Column="1" Margin="8,0,0,0">
                         <TextBlock x:Name="TxtScoreAfterTitle" FontSize="13" FontWeight="SemiBold"
                                    Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                         <ItemsControl x:Name="ScoreAfterCard" ItemTemplate="{StaticResource CheckRowTemplate}" />
-                        <Button x:Name="BtnCaptureAfter" Margin="0,8,0,0" HorizontalAlignment="Left" />
+                        <Button x:Name="BtnCaptureAfter" Visibility="Collapsed" Margin="0,8,0,0" HorizontalAlignment="Left" />
                     </StackPanel>
                 </Grid>
                 <TextBlock x:Name="TxtScoreLimits" FontSize="11" TextWrapping="Wrap" Margin="0,14,0,0"
@@ -589,7 +807,8 @@ $script:ConsoleXaml = @'
             </StackPanel>
         </Grid>
 
-        <Grid x:Name="ScreenShare" Visibility="Collapsed">
+        <Grid x:Name="ScreenShare" Visibility="Collapsed" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" Margin="24,4,24,76">
+            <Button x:Name="BtnBackShare" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,16,0" Panel.ZIndex="5" />
             <StackPanel Margin="16">
                 <TextBlock x:Name="TxtShareTitle" FontSize="18" FontWeight="SemiBold"
                            Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
@@ -605,12 +824,13 @@ $script:ConsoleXaml = @'
                 <WrapPanel Margin="0,14,0,0">
                     <Button x:Name="BtnSaveReport" Margin="0,0,8,0" />
                     <Button x:Name="BtnOpenIssueForm" Margin="0,0,8,0" />
-                    <Button x:Name="BtnDisableShare" Margin="0,0,8,0" />
+                    <Button x:Name="BtnDisableShare" Visibility="Collapsed" Margin="0,0,8,0" />
                 </WrapPanel>
             </StackPanel>
         </Grid>
 
-        <Grid x:Name="ScreenAbout" Visibility="Collapsed">
+        <Grid x:Name="ScreenAbout" Visibility="Collapsed" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" Margin="24,4,24,76">
+            <Button x:Name="BtnBackAbout" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,16,0" Panel.ZIndex="5" />
             <StackPanel Margin="16" MaxWidth="480">
                 <StackPanel Orientation="Horizontal">
                     <!-- Source is set in code, from the installed simrig.ico. A path
@@ -640,13 +860,13 @@ $script:ConsoleXaml = @'
                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                 <WrapPanel Margin="0,14,0,0">
                     <Button x:Name="BtnCheckUpdate" Margin="0,0,8,0" />
-                    <Button x:Name="BtnBuyMeACoffee" Margin="0,0,8,0" />
+                    <Button x:Name="BtnBuyMeACoffee" Visibility="Collapsed" Margin="0,0,8,0" />
                     <Button x:Name="BtnUninstall" Margin="0,0,8,0" />
                 </WrapPanel>
             </StackPanel>
         </Grid>
 
-        <Border x:Name="UninstallDialog" Visibility="Collapsed"
+        <Border x:Name="UninstallDialog" Visibility="Collapsed" Panel.ZIndex="12"
                 HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
             <Border Style="{StaticResource CardBorderStyle}" MaxWidth="480"
                     HorizontalAlignment="Center" VerticalAlignment="Center" Padding="20">
@@ -682,9 +902,15 @@ $script:ButtonModeMap = @{
     NotReadyGpu = @('BtnFixGpu', 'BtnStartAnyway', 'BtnStartAnywayTools', 'BtnRecheck', 'BtnApplyTuning', 'BtnUndoTuning', 'BtnUndo', 'BtnDryRun', 'BtnOpenLog')
     Busy        = @()
     Watching    = @('BtnEndSession', 'BtnOpenLog')
-    Restored    = @('BtnPush', 'BtnSaveLatencyMon', 'BtnOpenFolder', 'BtnOpenReport', 'BtnOpenLog')
-    RestoredRed = @('BtnFix', 'BtnRestore', 'BtnUndo', 'BtnOpenLog')
+    # BtnRecheck: a finished session ends with a way to the next one (re-check, then Start). Before
+    # 2026-11-08 the only way on from here was to close the console and open it again.
+    Restored    = @('BtnPush', 'BtnSaveLatencyMon', 'BtnOpenFolder', 'BtnOpenReport', 'BtnRecheck', 'BtnOpenLog')
+    # BtnRaceAnyway: an unfinished or partly restored session must never be a dead end (2026-11-08).
+    RestoredRed = @('BtnFix', 'BtnRestore', 'BtnRaceAnyway', 'BtnUndo', 'BtnOpenLog')
     Pushed      = @('BtnSaveLatencyMon', 'BtnOpenFolder', 'BtnOpenReport', 'BtnOpenLog')
+    # After a restore that the 45 minute menu timeout started, when the sim starts again: one click quiets Windows
+    # again for a new session (2026-11-08).
+    QuietAgain  = @('BtnQuietAgain', 'BtnPush', 'BtnOpenReport', 'BtnOpenLog')
 }
 
 # One accent per mode: the button that is the thing to do next in that state.
@@ -704,12 +930,13 @@ $script:ButtonModeAccentMap = @{
     Restored    = 'BtnPush'
     RestoredRed = 'BtnFix'
     Pushed      = 'BtnOpenReport'
+    QuietAgain  = 'BtnQuietAgain'
 }
 
 # All buttons that Show-ButtonSet knows about (union of every mode's list).
 $script:AllButtonNames = @(
     'BtnDryRun', 'BtnStart', 'BtnStartTools', 'BtnStartAnyway', 'BtnStartAnywayTools', 'BtnFixGpu', 'BtnRecheck', 'BtnEndSession',
-    'BtnRestore', 'BtnFix', 'BtnUndo', 'BtnPush', 'BtnSaveLatencyMon',
+    'BtnRestore', 'BtnFix', 'BtnRaceAnyway', 'BtnQuietAgain', 'BtnUndo', 'BtnPush', 'BtnSaveLatencyMon',
     'BtnOpenFolder', 'BtnOpenReport', 'BtnOpenLog',
     'BtnApplyTuning', 'BtnUndoTuning'
 )
@@ -717,11 +944,21 @@ $script:AllButtonNames = @(
 # v4.2 screens (exposed for tests) and every named element they add.
 $script:ScreenNames = @('ScreenFirstRun', 'ScreenMyPc', 'ScreenGaps', 'ScreenScore', 'ScreenShare', 'ScreenAbout')
 
+# Design C (beta.2 P5): the elements of the main screen, the status bar and the details overlay.
+$script:MainScreenNames = @(
+    'MainStage', 'RingArc', 'TxtRingCenter', 'TxtMainTitle', 'TxtMainLine', 'NoteBox', 'TxtNote', 'BtnNoteDetails',
+    'BtnMain', 'LinkRow', 'BtnLink1', 'BtnLink2', 'OptionsPanel', 'TxtHint', 'ChkTools', 'ChkTrace', 'BtnMore',
+    'StatusBar', 'BarStep0', 'BarStep1', 'BarStep2', 'BarStep3', 'BtnBarPill', 'BarDot', 'BarPillText', 'BarItem1', 'BarItem2', 'BarItem3',
+    'DetailsOverlay', 'TxtDetailsTitle', 'BtnDetailsClose', 'BtnDetailsAll',
+    'PanelOverlay', 'TxtPanelTitle', 'TxtPanelIntro', 'BtnPanelClose', 'PanelGroups', 'BtnPanelShowAll', 'TxtPanelFoot'
+)
+
 $script:V42ContractNames = @(
     'ScreenFirstRun', 'ScreenMyPc', 'ScreenGaps', 'ScreenScore', 'ScreenShare', 'ScreenAbout',
     'TxtFirstRunTitle', 'TxtFirstRunChangesHeading', 'TxtFirstRunChangesBody',
     'TxtFirstRunNeverHeading', 'TxtFirstRunNeverBody', 'TxtFirstRunSessionLabel', 'TxtFirstRunSessionPath',
-    'BtnFirstRunChangeFolder', 'BtnFirstRunDryRun', 'BtnFirstRunGuide', 'BtnFirstRunContinue',
+    'BtnFirstRunChangeFolder', 'BtnFirstRunDryRun', 'BtnFirstRunGuide', 'BtnFirstRunContinue', 'TxtFirstRunFolderNote',
+    'BtnBackMyPc', 'BtnBackGaps', 'BtnBackScore', 'BtnBackShare', 'BtnBackAbout',
     'TxtMyPcTitle', 'TxtMyPcCpuTitle', 'MyPcCpuCard', 'TxtMyPcGpuTitle', 'MyPcGpuCard',
     'TxtMyPcDisplayTitle', 'MyPcDisplayCard', 'BtnConfirmDisplayLayout',
     'TxtMyPcIracingTitle', 'MyPcIracingCard', 'TxtMyPcPeripheralsTitle', 'MyPcPeripheralsCard',
@@ -807,6 +1044,11 @@ $script:V42ButtonTextMap = @{
     BtnUninstallCancel      = 'Uninstall_Cancel'
     BtnUninstall            = 'Uninstall_Open'
     BtnUninstallConfirm     = 'Uninstall_Confirm'
+    BtnBackMyPc             = 'Screen_Back'
+    BtnBackGaps             = 'Screen_Back'
+    BtnBackScore            = 'Screen_Back'
+    BtnBackShare            = 'Screen_Back'
+    BtnBackAbout            = 'Screen_Back'
 }
 
 # ---------------------------------------------------------------------------
@@ -961,14 +1203,14 @@ function Initialize-ConsoleView {
         'StepText1', 'StepText2', 'StepText3', 'StepText4', 'StepText5',
         'Banner', 'BannerIcon', 'BannerTitle', 'BannerText',
         'BtnDryRun', 'BtnStart', 'BtnStartTools', 'BtnStartAnyway', 'BtnStartAnywayTools', 'BtnFixGpu', 'BtnRecheck',
-        'BtnEndSession', 'BtnRestore', 'BtnFix', 'BtnUndo',
+        'BtnEndSession', 'BtnRestore', 'BtnFix', 'BtnRaceAnyway', 'BtnQuietAgain', 'BtnUndo',
         'BtnPush', 'BtnSaveLatencyMon', 'BtnOpenFolder', 'BtnOpenReport', 'BtnOpenLog',
         'BtnApplyTuning', 'BtnUndoTuning',
         'TuningConfirmDialog', 'TuningConfirmTitle', 'TuningConfirmText', 'TuningTickList',
         'BtnTuningConfirmApply', 'BtnTuningConfirmCancel',
         'ListLeftTitle', 'CheckList', 'ListRightTitle', 'Timeline', 'SideKeys',
         'TxtVerdict', 'TxtStatusLeft', 'TxtStatusRight', 'AboutIcon'
-    ) + $script:V42ContractNames
+    ) + $script:MainScreenNames + $script:V42ContractNames
 
     $view = @{}
     foreach ($name in $names) {
@@ -1219,6 +1461,9 @@ function Show-Banner {
     if ($null -eq $banner) {
         return
     }
+    # Design C (beta.2 P5): the banner is not in the picture of the main screen. It shows only while it has a message
+    # (a Dry run result, an error), and is hidden again when both texts are empty.
+    $banner.Visibility = $(if ([string]::IsNullOrEmpty($Title) -and [string]::IsNullOrEmpty($Text)) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible })
 
     $brushKey = switch ($Kind) {
         'Ok' { 'SystemFillColorSuccessBackgroundBrush' }
@@ -1450,7 +1695,7 @@ function Get-ButtonSetName {
     [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet('Preflight', 'NotReady', 'NotReadyGpu', 'Busy', 'Watching', 'Restored', 'RestoredRed', 'Pushed')]
+        [ValidateSet('Preflight', 'NotReady', 'NotReadyGpu', 'Busy', 'Watching', 'Restored', 'RestoredRed', 'Pushed', 'QuietAgain')]
         [string] $Mode,
         [Parameter(Mandatory)] [bool] $TuningAllowed,
         [bool] $TuningOffered,
@@ -1467,6 +1712,67 @@ function Get-ButtonSetName {
     return [pscustomobject]@{ Mode = $effective; Name = $names; Accent = (Get-ButtonModeAccent -Mode $effective) }
 }
 
+function Invoke-RestoreFollowUp {
+    <#
+        .SYNOPSIS
+        Runs the steps that come after a restore returned a verdict (the screen, the report), each one
+        guarded, and returns the end mode that the VERDICT decides.
+
+        .DESCRIPTION
+        2026-11-08: the report write threw after a restore that had worked, and the console called the
+        whole restore "elevated step failed". Once a verdict exists, nothing after it may change what
+        the restore was. A step that throws becomes a warning (and -OnWarn, which the console uses to
+        log it and put the buttons up); the mode comes from Get-SimRigRestoreEndMode and from nothing
+        else. The console and the self-test call this same function, so the self-test's "report write
+        throws" fixture exercises the guard that the console runs.
+
+        -Step is a list of objects with Stage (text) and Action (script block).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [AllowNull()] $Verdict,
+        [Parameter(Mandatory)] [object[]] $Step,
+        [scriptblock] $OnWarn
+    )
+
+    $mode = Get-SimRigRestoreEndMode -Verdict $Verdict
+    $warning = [System.Collections.Generic.List[object]]::new()
+    foreach ($s in $Step) {
+        try { & $s.Action }
+        catch {
+            $warning.Add([pscustomobject]@{ Stage = [string]$s.Stage; Message = $_.Exception.Message })
+            if ($OnWarn) {
+                try { & $OnWarn $s.Stage $_ $mode }
+                catch { $warning.Add([pscustomobject]@{ Stage = 'warning handler'; Message = $_.Exception.Message }) }
+            }
+        }
+    }
+    return [pscustomobject]@{ Mode = $mode; Warning = $warning.ToArray() }
+}
+
+function Get-ButtonSetRaceWay {
+    <#
+        .SYNOPSIS
+        The buttons of a mode that lead on to a race; empty when the mode is a dead end. Pure, so the
+        self-test and the tests ask the same question: "does this end state still let him race?"
+
+        .DESCRIPTION
+        The ways on are Start (and its capture-tools form), Start anyway, Race anyway, Quiet again, and
+        Re-check, which runs the preflight and so leads to Start. A mode that offers none of them is a
+        dead end. On 2026-11-08 the Restore-needs-you screen was one: Fix, Restore, Undo and Open log.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Preflight', 'NotReady', 'NotReadyGpu', 'Busy', 'Watching', 'Restored', 'RestoredRed', 'Pushed', 'QuietAgain')]
+        [string] $Mode
+    )
+    $ways = @('BtnStart', 'BtnStartTools', 'BtnStartAnyway', 'BtnStartAnywayTools', 'BtnRaceAnyway', 'BtnQuietAgain', 'BtnRecheck')
+    $names = @((Get-ButtonSetName -Mode $Mode -TuningAllowed $false).Name)
+    return @($names | Where-Object { $ways -contains $_ })
+}
+
 function Show-ButtonSet {
     <#
         .SYNOPSIS
@@ -1476,7 +1782,7 @@ function Show-ButtonSet {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet('Preflight', 'NotReady', 'NotReadyGpu', 'Busy', 'Watching', 'Restored', 'RestoredRed', 'Pushed')]
+        [ValidateSet('Preflight', 'NotReady', 'NotReadyGpu', 'Busy', 'Watching', 'Restored', 'RestoredRed', 'Pushed', 'QuietAgain')]
         [string]$Mode
     )
 
@@ -1510,6 +1816,653 @@ function Show-ButtonSet {
         # off the last mode's button, or two of them glow.
         $button.Style = if ($name -eq $accentName) { $accentStyle } else { $null }
     }
+    # Design C (beta.2 P5): the main screen follows the mode.
+    Invoke-MainScreenUpdate -Mode $Mode
+}
+
+function Get-SimRigMainScreen {
+    <#
+        .SYNOPSIS
+        What the main screen shows in one state (design C, beta.2 P5): the ring, the title, the one line, the note,
+        the one main button, the small links, the steps and the status bar. Pure: it reads nothing and touches no
+        window, so every state is tested with the exact words.
+
+        .DESCRIPTION
+        -Text is the table of words (SimRig.Strings.ps1, $script:SimRigStrings), given in, so that this file does not
+        depend on it. -Facts holds the numbers of the moment; a key that is missing has a neutral default:
+          ProblemCount, NoteCount, NoteText   the checks: things to look at, notes that are safe to ignore, and the first note sentence
+          Step, Total                         the progress of a change or of a put back ("12 of 55")
+          ElapsedSeconds                      the race time on the ring
+          TurnedBack                          settings that Windows turned back on during the race
+          PutBack, PutBackTotal, NotPutBack   the result of the put back
+          LogsOnShare                         $true, $false, or $null when not known
+          CheckedAt, OkCount                  the last check ("18:01", 113)
+          IRacing                             'running', 'not running' or 'closed'
+          TraceText                           the trace item of the status bar, or empty for "Trace: off"
+        The Action of the main button and of each link is a key that the controller maps to a handler:
+        Start, Recheck, StartAnyway, EndSession, RaceAgain, OpenReport, TryAgain, PutBack, RaceAnyway, QuietAgain, ShowDetails.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Text', Justification = 'Used inside the scriptblock $word, which the analyzer does not follow.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Reading', 'ReadFailed', 'Checking', 'Ready', 'NotReady', 'Changing', 'Racing', 'PuttingBack', 'DoneGood', 'DoneBad', 'Unfinished', 'QuietAgain')]
+        [string] $State,
+        [Parameter(Mandatory)] [hashtable] $Text,
+        [hashtable] $Facts = @{}
+    )
+
+    $fact = { param([string] $Key, $Default) if ($Facts.ContainsKey($Key) -and $null -ne $Facts[$Key]) { $Facts[$Key] } else { $Default } }
+    $word = { param([string] $Key) if ($Text.ContainsKey($Key)) { [string]$Text[$Key] } else { $Key } }
+    $problems = [int](& $fact 'ProblemCount' 0)
+    $notes = [int](& $fact 'NoteCount' 0)
+    $noteText = [string](& $fact 'NoteText' '')
+    $step = (& $fact 'Step' $null)
+    $total = (& $fact 'Total' $null)
+    $hasCount = ($null -ne $step -and $null -ne $total)
+    $turnedBack = [int](& $fact 'TurnedBack' 0)
+    $putBack = (& $fact 'PutBack' $null)
+    $putBackTotal = (& $fact 'PutBackTotal' $null)
+    $notPutBack = [int](& $fact 'NotPutBack' 0)
+    $logs = (& $fact 'LogsOnShare' $null)
+    $checkedAt = [string](& $fact 'CheckedAt' '')
+    $okCount = [int](& $fact 'OkCount' 0)
+    # The console keeps a token (running, not running, closed); the words are in the strings file.
+    $iracingWord = { param([string] $Token) & $word $(switch ($Token) { 'running' { 'Main_IRacing_Running' } 'closed' { 'Main_IRacing_Closed' } default { 'Main_IRacing_NotRunning' } }) }
+    $iracing = & $iracingWord ([string](& $fact 'IRacing' 'not running'))
+    $traceText = [string](& $fact 'TraceText' '')
+    $elapsed = [int](& $fact 'ElapsedSeconds' 0)
+
+    $link = { param([string] $Key, [string] $Action) [pscustomobject]@{ Text = (& $word $Key); Action = $Action } }
+    $ring = { param([string] $Kind, [double] $Fraction, [string] $Center, [string] $Label) [pscustomobject]@{ Kind = $Kind; Fraction = $Fraction; Center = $Center; Label = $Label } }
+
+    $title = ''; $line = ''; $main = $null; $links = @(); $ringValue = $null; $stepNow = 0; $showOptions = $false
+    $pill = [pscustomobject]@{ Text = (& $word 'Main_Bar_Normal'); Color = 'Green' }
+    $checkedText = if ($checkedAt) {
+        if ($notes -gt 0) { (& $word 'Main_Bar_CheckedNote') -f $checkedAt, ($(if ($notes -eq 1) { & $word 'Main_Bar_NoteOne' } else { (& $word 'Main_Bar_NoteMany') -f $notes })) }
+        else { (& $word 'Main_Bar_Checked') -f $checkedAt, $okCount }
+    } else { & $word 'Main_Bar_CheckedNoTime' }
+    $traceItem = if ($traceText) { $traceText } else { & $word 'Main_Bar_TraceOff' }
+    $barItem = @(((& $word 'Main_Bar_IRacing') -f $iracing), $checkedText, $traceItem)
+
+    switch ($State) {
+        'Reading' {
+            $title = & $word 'Startup_ReadingTitle'; $line = & $word 'Startup_ReadingLine'
+            $ringValue = & $ring 'Working' 0.25 '...' (& $word 'Main_Ring_Working')
+        }
+        'ReadFailed' {
+            $title = & $word 'Startup_ReadingFailedTitle'; $line = & $word 'Startup_ReadingFailedLine'
+            $main = [pscustomobject]@{ Text = (& $word 'Startup_ReadingFailedMain'); Action = 'CheckAgain' }
+            $ringValue = & $ring 'Warn' 1.0 '!' (& $word 'Main_Ring_Warn')
+        }
+        'Checking' {
+            $title = & $word 'Main_Checking_Title'; $line = & $word 'Main_Checking_Line'
+            $ringValue = & $ring 'Working' 0.25 '...' (& $word 'Main_Ring_Working')
+        }
+        'Ready' {
+            $title = & $word 'Main_Ready_Title'; $line = & $word 'Main_Ready_Line'
+            $main = [pscustomobject]@{ Text = (& $word 'Main_Ready_Start'); Action = 'Start' }
+            $links = @(& $link 'Main_Ready_Link' 'Recheck')
+            $ringValue = & $ring 'Done' 1.0 ([string][char]0x2713) (& $word 'Main_Ring_Ready')
+            $showOptions = $true
+        }
+        'NotReady' {
+            $title = if ($problems -eq 1) { & $word 'Main_NotReady_One' } else { (& $word 'Main_NotReady_Many') -f $problems }
+            $line = & $word 'Main_NotReady_Line'
+            $main = [pscustomobject]@{ Text = (& $word 'Main_NotReady_Main'); Action = 'Recheck' }
+            $links = @(& $link 'Main_NotReady_Link' 'StartAnyway')
+            $ringValue = & $ring 'Warn' 1.0 '!' (& $word 'Main_Ring_Warn')
+            $barItem[1] = if ($checkedAt) { (& $word 'Main_Bar_CheckedNote') -f $checkedAt, $title } else { & $word 'Main_Bar_CheckedNoTime' }
+            $showOptions = $true
+        }
+        'Changing' {
+            $title = & $word 'Main_Changing_Title'
+            $line = if ($hasCount) { (& $word 'Main_Changing_Line') -f $step, $total } else { & $word 'Main_Changing_LineNoCount' }
+            $ringValue = & $ring 'Working' $(if ($hasCount -and [double]$total -gt 0) { [Math]::Min(1.0, [double]$step / [double]$total) } else { 0.25 }) '...' (& $word 'Main_Ring_Working')
+            $stepNow = 1
+        }
+        'Racing' {
+            $title = & $word 'Main_Racing_Title'; $line = & $word 'Main_Racing_Line'
+            $main = [pscustomobject]@{ Text = (& $word 'Main_Racing_Main'); Action = 'EndSession' }
+            $clock = if ($elapsed -ge 3600) { '{0}:{1:00}:{2:00}' -f [int][Math]::Floor($elapsed / 3600), [int][Math]::Floor(($elapsed % 3600) / 60), ($elapsed % 60) }
+            else { '{0:00}:{1:00}' -f [int][Math]::Floor($elapsed / 60), ($elapsed % 60) }
+            $ringValue = & $ring 'Racing' 0.63 $clock ((& $word 'Main_Ring_Racing') -f $clock)
+            $pill = [pscustomobject]@{ Text = (& $word 'Main_Bar_Off'); Color = 'Blue' }
+            $stepNow = 2
+            $barItem = @(((& $word 'Main_Bar_IRacing') -f $(if ($Facts.ContainsKey('IRacing')) { $iracing } else { & $iracingWord 'running' })), ((& $word 'Main_Bar_TurnedBack') -f $turnedBack), $traceItem)
+        }
+        'PuttingBack' {
+            $title = & $word 'Main_Putting_Title'
+            $line = if ($hasCount) { (& $word 'Main_Putting_Line') -f $step, $total } else { & $word 'Main_Putting_LineNoCount' }
+            $ringValue = & $ring 'Working' $(if ($hasCount -and [double]$total -gt 0) { [Math]::Min(1.0, [double]$step / [double]$total) } else { 0.25 }) '...' (& $word 'Main_Ring_Working')
+            $pill = [pscustomobject]@{ Text = (& $word 'Main_Bar_Off'); Color = 'Blue' }
+            $stepNow = 3
+        }
+        'DoneGood' {
+            $title = & $word 'Main_Done_Title'
+            $line = if ($null -ne $putBack -and $null -ne $putBackTotal) { (& $word 'Main_Done_Line') -f $putBack, $putBackTotal } else { '' }
+            if ($logs -eq $true) { $line += & $word 'Main_Done_LineShare' }
+            $line = $line.Trim()
+            $main = [pscustomobject]@{ Text = (& $word 'Main_Done_Main'); Action = 'RaceAgain' }
+            $links = @(& $link 'Main_Done_Link' 'OpenReport')
+            $ringValue = & $ring 'Done' 1.0 ([string][char]0x2713) (& $word 'Main_Ring_Done')
+            $stepNow = 3
+            $logItem = if ($logs -eq $true) { & $word 'Main_Bar_LogsShare' } else { & $word 'Main_Bar_LogsLocal' }
+            $putItem = if ($null -ne $putBack -and $null -ne $putBackTotal) { (& $word 'Main_Bar_PutBack') -f $putBack, $putBackTotal } else { '' }
+            $barItem = @(((& $word 'Main_Bar_IRacing') -f $(if ($Facts.ContainsKey('IRacing')) { $iracing } else { & $iracingWord 'closed' })), $putItem, $logItem)
+        }
+        'DoneBad' {
+            $title = if ($notPutBack -eq 1) { & $word 'Main_DoneBad_One' } else { (& $word 'Main_DoneBad_Many') -f $notPutBack }
+            $line = & $word 'Main_DoneBad_Line'
+            $main = [pscustomobject]@{ Text = (& $word 'Main_DoneBad_Main'); Action = 'TryAgain' }
+            $links = @(& $link 'Main_DoneBad_Link' 'PutBack')
+            $ringValue = & $ring 'Bad' 1.0 '!' (& $word 'Main_Ring_Bad')
+            $stepNow = 3
+            $pill = [pscustomobject]@{ Text = (& $word 'Main_Bar_Off'); Color = 'Red' }
+        }
+        'QuietAgain' {
+            # After a put back that the menu timeout started, when the sim starts again (2026-11-08).
+            $title = & $word 'Main_QuietAgain_Title'; $line = & $word 'Main_QuietAgain_Line'
+            $main = [pscustomobject]@{ Text = (& $word 'Main_QuietAgain_Main'); Action = 'QuietAgain' }
+            $links = @(& $link 'Main_Done_Link' 'OpenReport')
+            $ringValue = & $ring 'Warn' 1.0 '!' (& $word 'Main_Ring_Warn')
+            $stepNow = 3
+        }
+        'Unfinished' {
+            $title = & $word 'Main_Unfinished_Title'; $line = & $word 'Main_Unfinished_Line'
+            $main = [pscustomobject]@{ Text = (& $word 'Main_Unfinished_Main'); Action = 'PutBack' }
+            $links = @(& $link 'Main_Unfinished_Link' 'RaceAnyway')
+            $ringValue = & $ring 'Warn' 1.0 '!' (& $word 'Main_Ring_Warn')
+            $stepNow = 3
+            $pill = [pscustomobject]@{ Text = (& $word 'Main_Bar_Off'); Color = 'Amber' }
+        }
+    }
+
+    # A step that has its own words (the trace start and stop): the controller gives a title and a line, and they replace those of the busy state.
+    $busyTitle = [string](& $fact 'BusyTitle' '')
+    if ($busyTitle -and @('Checking', 'Changing', 'PuttingBack') -contains $State) { $title = $busyTitle; $line = [string](& $fact 'BusyLine' $line) }
+    $note = $null
+    $problemText = [string](& $fact 'ProblemText' '')
+    if ($State -eq 'NotReady' -and $problemText) {
+        $note = [pscustomobject]@{ Text = $problemText; DetailsText = (& $word 'Main_Note_Details'); DetailsAction = 'ShowDetails' }
+    }
+    if ($State -eq 'Ready' -and $notes -gt 0) {
+        $note = [pscustomobject]@{
+            Text       = if ($notes -eq 1) { (& $word 'Main_Note_One') -f $noteText } else { (& $word 'Main_Note_Many') -f $notes, $noteText }
+            DetailsText = & $word 'Main_Note_Details'
+            DetailsAction = 'ShowDetails'
+        }
+    }
+    $stepName = @('Main_Step_Check', 'Main_Step_GetReady', 'Main_Step_Race', 'Main_Step_PutBack')
+    $steps = @(0..3 | ForEach-Object { [pscustomobject]@{ Text = (& $word $stepName[$_]); Current = ($_ -eq $stepNow) } })
+    return [pscustomobject]@{
+        State       = $State
+        Ring        = $ringValue
+        Title       = $title
+        Line        = $line
+        Note        = $note
+        Main        = $main
+        Links       = @($links)
+        ShowOptions = $showOptions
+        Steps       = $steps
+        Bar         = [pscustomobject]@{ Pill = $pill; Item = @($barItem) }
+    }
+}
+
+# --------------------------------------------------------------------------
+# The main screen, design C (beta.2 P5). The controller keeps calling Show-ButtonSet with a mode, as it always did;
+# the mode, the busy kind and a few facts decide the state of the screen (Get-MainScreenState), the pure model gives
+# its words (Get-SimRigMainScreen) and Show-MainScreen puts them in the window.
+# --------------------------------------------------------------------------
+$script:MainFacts = @{}
+$script:MainBusyKind = 'Checking'
+$script:MainOptionTools = $false
+$script:MainLastMode = $null
+
+function Add-MainScreenFact {
+    <# Keeps one fact for the next screen (see Get-SimRigMainScreen for the keys). No window is touched. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Key, [AllowNull()] $Value)
+    $script:MainFacts[$Key] = $Value
+}
+
+function Get-MainScreenState {
+    <#
+        .SYNOPSIS
+        The state of the main screen for a button mode (the controller's own vocabulary), the busy kind, and whether
+        the start found an unfinished session. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Preflight', 'NotReady', 'NotReadyGpu', 'Busy', 'Watching', 'Restored', 'RestoredRed', 'Pushed', 'QuietAgain')]
+        [string] $Mode,
+        [ValidateSet('Reading', 'ReadFailed', 'Checking', 'Changing', 'PuttingBack')]
+        [string] $BusyKind = 'Checking',
+        [bool] $Unfinished = $false
+    )
+    switch ($Mode) {
+        'Preflight' { return 'Ready' }
+        'NotReady' { return 'NotReady' }
+        'NotReadyGpu' { return 'NotReady' }
+        'Busy' { return $BusyKind }
+        'Watching' { return 'Racing' }
+        'Restored' { return 'DoneGood' }
+        'RestoredRed' { if ($Unfinished) { return 'Unfinished' } else { return 'DoneBad' } }
+        'Pushed' { return 'DoneGood' }
+        'QuietAgain' { return 'QuietAgain' }
+    }
+}
+
+function Get-MainActionButtonName {
+    <#
+        .SYNOPSIS
+        The name of the old button whose click handler an action of the main screen runs. The handlers stay where they
+        were; the old buttons are in the tree and not shown. A tick box decides between the plain start and the start
+        with the capture tools. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Start', 'Recheck', 'StartAnyway', 'EndSession', 'RaceAgain', 'OpenReport', 'TryAgain', 'PutBack', 'RaceAnyway', 'QuietAgain')]
+        [string] $Action,
+        [bool] $WithTools = $false
+    )
+    switch ($Action) {
+        'Start' { if ($WithTools) { return 'BtnStartTools' } else { return 'BtnStart' } }
+        'StartAnyway' { if ($WithTools) { return 'BtnStartAnywayTools' } else { return 'BtnStartAnyway' } }
+        'Recheck' { return 'BtnRecheck' }
+        'EndSession' { return 'BtnEndSession' }
+        'RaceAgain' { return 'BtnRecheck' }
+        'OpenReport' { return 'BtnOpenReport' }
+        'TryAgain' { return 'BtnFix' }
+        'PutBack' { return 'BtnRestore' }
+        'RaceAnyway' { return 'BtnRaceAnyway' }
+        'QuietAgain' { return 'BtnQuietAgain' }
+    }
+}
+
+function Initialize-MainScreenWord {
+    <#
+        .SYNOPSIS
+        The words of the line above the two tick boxes and of the two tick boxes (Main_Ready_Hint, Main_Option_Tools, Main_Option_Trace).
+        .DESCRIPTION
+        RIG-RESULT-P8 (2026-12-01) finding 4: the console wrote them in Initialize-MainScreen, which the picture tool of the five states does not run,
+        so P5-Ready.png showed two empty tick boxes and no line. One function now, called by both. A name that is not in the window is skipped.
+    #>
+    [CmdletBinding()]
+    param()
+    $hint = Get-SimRigViewElement -Name 'TxtHint'
+    $tools = Get-SimRigViewElement -Name 'ChkTools'
+    $trace = Get-SimRigViewElement -Name 'ChkTrace'
+    if ($null -ne $hint) { $hint.Text = (Get-SimRigString -Key 'Main_Ready_Hint') }
+    if ($null -ne $tools) { $tools.Content = (Get-SimRigString -Key 'Main_Option_Tools') }
+    if ($null -ne $trace) { $trace.Content = (Get-SimRigString -Key 'Main_Option_Trace') }
+}
+
+function Show-MainScreen {
+    <#
+        .SYNOPSIS
+        Puts one main screen model (Get-SimRigMainScreen) in the window. Safe to call before the window exists or with a
+        name that is not in the XAML: it does nothing for what is not there.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Screen)
+
+    $text = { param([string] $Name, [string] $Value) $e = Get-SimRigViewElement -Name $Name; if ($null -ne $e) { $e.Text = $Value } }
+    $visible = { param([string] $Name, [bool] $On) $e = Get-SimRigViewElement -Name $Name; if ($null -ne $e) { $e.Visibility = $(if ($On) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }) } }
+    $brush = {
+        param([string] $Color)
+        $anchor = Get-SimRigViewElement -Name 'TxtMainTitle'
+        if ($null -eq $anchor) { return $null }
+        $key = switch ($Color) {
+            'Green' { 'SystemFillColorSuccessBrush' } 'Blue' { 'AccentFillColorDefaultBrush' } 'Amber' { 'SystemFillColorCautionBrush' }
+            'Red' { 'SystemFillColorCriticalBrush' } default { 'AccentFillColorDefaultBrush' }
+        }
+        $found = $anchor.TryFindResource($key)
+        if ($null -eq $found -and $Color -eq 'Amber') { $found = [System.Windows.Media.Brushes]::DarkOrange }
+        return $found
+    }
+
+    # The words. TxtTitle and TxtSubtitle (the old heading) are kept in step: other code and the tests read them.
+    & $text 'TxtMainTitle' $Screen.Title
+    & $text 'TxtMainLine' $Screen.Line
+    & $text 'TxtTitle' $Screen.Title
+    & $text 'TxtSubtitle' $Screen.Line
+
+    # The ring.
+    $ringKind = [string]$Screen.Ring.Kind
+    $arc = Get-SimRigViewElement -Name 'RingArc'
+    if ($null -ne $arc) {
+        $ringColor = switch ($ringKind) { 'Done' { 'Green' } 'Racing' { 'Blue' } 'Warn' { 'Amber' } 'Bad' { 'Red' } default { 'Blue' } }
+        $b = & $brush $ringColor
+        if ($null -ne $b) { $arc.Stroke = $b }
+        if ([double]$Screen.Ring.Fraction -ge 1.0) { $arc.StrokeDashArray = $null }
+        else {
+            # The dash is counted in stroke widths (10): the circle is 152 wide, so 47.75 of them go round.
+            # RIG-RESULT-P8 finding 3: DoubleCollection::new(object[]) has no overload ("Cannot find an overload for new"), so the Racing screen threw.
+            $dash = [System.Windows.Media.DoubleCollection]::new()
+            $dash.Add([double]$Screen.Ring.Fraction * 47.75)
+            $dash.Add(100.0)
+            $arc.StrokeDashArray = $dash
+        }
+    }
+    & $text 'TxtRingCenter' $Screen.Ring.Center
+    $center = Get-SimRigViewElement -Name 'TxtRingCenter'
+    if ($null -ne $center) { $center.FontSize = $(if ([string]$Screen.Ring.Center -match '^\d') { 34 } else { 64 }) }
+
+    # The note and its link.
+    & $visible 'NoteBox' ($null -ne $Screen.Note)
+    if ($null -ne $Screen.Note) {
+        & $text 'TxtNote' $Screen.Note.Text
+        $details = Get-SimRigViewElement -Name 'BtnNoteDetails'
+        if ($null -ne $details) { $details.Content = $Screen.Note.DetailsText; $details.Tag = [string]$Screen.Note.DetailsAction }
+    }
+
+    # The one main button and the links.
+    $mainButton = Get-SimRigViewElement -Name 'BtnMain'
+    if ($null -ne $mainButton) {
+        $mainButton.Visibility = $(if ($null -ne $Screen.Main) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed })
+        if ($null -ne $Screen.Main) { $mainButton.Content = $Screen.Main.Text; $mainButton.Tag = [string]$Screen.Main.Action }
+    }
+    $links = @($Screen.Links)
+    foreach ($i in 0..1) {
+        $b = Get-SimRigViewElement -Name ('BtnLink{0}' -f ($i + 1))
+        if ($null -eq $b) { continue }
+        if ($i -lt $links.Count) { $b.Content = $links[$i].Text; $b.Tag = [string]$links[$i].Action; $b.Visibility = [System.Windows.Visibility]::Visible }
+        else { $b.Visibility = [System.Windows.Visibility]::Collapsed }
+    }
+    & $visible 'LinkRow' ($links.Count -gt 0)
+
+    # The line and the two tick boxes before a race.
+    & $visible 'OptionsPanel' ([bool]$Screen.ShowOptions)
+
+    # The status bar.
+    $stepIndex = 0
+    foreach ($st in @($Screen.Steps)) {
+        $e = Get-SimRigViewElement -Name ('BarStep{0}' -f $stepIndex)
+        if ($null -ne $e) {
+            $e.Text = [string]$st.Text
+            $e.FontWeight = $(if ($st.Current) { [System.Windows.FontWeights]::Bold } else { [System.Windows.FontWeights]::Normal })
+            $e.Opacity = $(if ($st.Current) { 1.0 } else { 0.6 })
+        }
+        $stepIndex++
+    }
+    & $text 'BarPillText' $Screen.Bar.Pill.Text
+    $dot = Get-SimRigViewElement -Name 'BarDot'
+    if ($null -ne $dot) { $b = & $brush ([string]$Screen.Bar.Pill.Color); if ($null -ne $b) { $dot.Fill = $b } }
+    $itemIndex = 1
+    foreach ($item in @($Screen.Bar.Item)) { & $text ('BarItem{0}' -f $itemIndex) ([string]$item); $itemIndex++ }
+}
+
+function Get-SimRigChangesPanel {
+    <#
+        .SYNOPSIS
+        The panel "What SimRig changes" (design C, beta.2 P6): the intro, the groups with their items and pills, and the footer, for
+        one phase (Before the race, Racing, Done). Pure: it reads nothing. The groups and the plain names come from the table
+        QuietPlain of known-good.psd1 and from the quiet items of this PC, so the panel is built from the quiet list and not from a
+        list in the window.
+
+        .DESCRIPTION
+        -Item: the quiet items that apply on this PC (each has Id, and Protected when Windows refuses the change). -Plain: the table
+        QuietPlain (Id to Group and Name). -GroupOrder: the keys in the order the panel shows them. -Text: the words. -Facts: CheckedAt,
+        ProtectedRan, PutBack, PutBackTotal. An item that has no entry in -Plain goes in a group "other" that the panel names with
+        its own id, so that nothing the app changes is left out of the list. A group with no item is not shown. A group in which each
+        item is protected shows the pill "Protected" while racing.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Plain', Justification = 'Used inside the scriptblock $entryOf, which the analyzer does not follow.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Text', Justification = 'Used inside the scriptblock $word, which the analyzer does not follow.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [AllowEmptyCollection()] [object[]] $Item = @(),
+        [AllowNull()] $Plain,
+        [Parameter(Mandatory)] [ValidateSet('Before', 'Racing', 'Done')] [string] $Phase,
+        [Parameter(Mandatory)] [hashtable] $Text,
+        [hashtable] $Facts = @{},
+        [string[]] $GroupOrder = @('updates', 'maintenance', 'diagnostics', 'edge', 'defender', 'services', 'gamebar', 'devices', 'apps')
+    )
+    $word = { param([string] $Key) if ($Text.ContainsKey($Key)) { [string]$Text[$Key] } else { $Key } }
+    $isProtected = { param($i) $null -ne $i -and $null -ne $i.PSObject.Properties['Protected'] -and $i.Protected -eq $true }
+    $entryOf = { param($id) if ($null -ne $Plain -and $Plain -is [System.Collections.IDictionary] -and $Plain.Contains([string]$id)) { $Plain[[string]$id] } else { $null } }
+
+    $byGroup = @{}
+    foreach ($i in @($Item | Where-Object { $null -ne $_ })) {
+        $e = & $entryOf $i.Id
+        $key = if ($null -ne $e -and $e -is [System.Collections.IDictionary] -and $e.Contains('Group') -and $GroupOrder -contains [string]$e['Group']) { [string]$e['Group'] } else { 'other' }
+        $name = if ($null -ne $e -and $e -is [System.Collections.IDictionary] -and $e.Contains('Name') -and -not [string]::IsNullOrWhiteSpace([string]$e['Name'])) { [string]$e['Name'] } else { [string]$i.Id }
+        if (-not $byGroup.ContainsKey($key)) { $byGroup[$key] = [System.Collections.Generic.List[object]]::new() }
+        $byGroup[$key].Add([pscustomobject]@{ Name = $name; Protected = [bool](& $isProtected $i) })
+    }
+
+    $groups = foreach ($key in (@($GroupOrder) + @('other'))) {
+        if (-not $byGroup.ContainsKey($key)) { continue }
+        $members = @($byGroup[$key].ToArray())
+        $protectedCount = @($members | Where-Object { $_.Protected }).Count
+        $allProtected = ($protectedCount -eq $members.Count)
+        # The apps are closed, not turned off: they do not come back (review P6 fix 8). Their own words and pill, never "Back on".
+        $descKey = if ($key -eq 'apps' -and $Phase -eq 'Racing') { 'Panel_Group_apps_DescRacing' } elseif ($key -eq 'apps' -and $Phase -eq 'Done') { 'Panel_Group_apps_DescDone' } else { 'Panel_Group_{0}_Desc' -f $key }
+        $desc = if ($key -eq 'other') { '' } else { & $word $descKey }
+        if ($protectedCount -gt 0) {
+            $sentence = if ($allProtected -and $members.Count -gt 1) { (& $word 'Panel_Desc_Protected_All') -f $members.Count }
+            elseif ($protectedCount -eq 1) { (& $word 'Panel_Desc_Protected_One') -f 1 }
+            else { (& $word 'Panel_Desc_Protected_Many') -f $protectedCount }
+            $desc = ($desc + ' ' + $sentence).Trim()
+        }
+        $pill = switch ($Phase) {
+            'Before' { [pscustomobject]@{ Text = (& $word 'Panel_Pill_Will'); Color = 'Grey' } }
+            'Done' { if ($key -eq 'apps') { [pscustomobject]@{ Text = (& $word 'Panel_Pill_NotReopened'); Color = 'Grey' } } else { [pscustomobject]@{ Text = (& $word 'Panel_Pill_Back'); Color = 'Green' } } }
+            default { if ($allProtected) { [pscustomobject]@{ Text = (& $word 'Panel_Pill_Protected'); Color = 'Grey' } } elseif ($key -eq 'apps') { [pscustomobject]@{ Text = (& $word 'Panel_Pill_Closed'); Color = 'Blue' } } else { [pscustomobject]@{ Text = (& $word 'Panel_Pill_Off'); Color = 'Blue' } } }
+        }
+        [pscustomobject]@{
+            Key   = $key
+            Name  = (& $word ('Panel_Group_{0}_Name' -f $key))
+            Count = $members.Count
+            Desc  = $desc
+            Pill  = $pill
+            Item  = @($members | ForEach-Object { [pscustomobject]@{ Text = $(if ($_.Protected) { $_.Name + (& $word 'Panel_Protected_Suffix') } else { $_.Name }); Protected = $_.Protected } })
+        }
+    }
+    $total = @($Item | Where-Object { $null -ne $_ }).Count
+    $checkedAt = if ($Facts.ContainsKey('CheckedAt')) { [string]$Facts['CheckedAt'] } else { '' }
+    $ran = if ($Facts.ContainsKey('ProtectedRan') -and $null -ne $Facts['ProtectedRan']) { [int]$Facts['ProtectedRan'] } else { 0 }
+    $foot = switch ($Phase) {
+        'Before' { if ($checkedAt) { (& $word 'Panel_Foot_Before') -f $checkedAt } else { & $word 'Panel_Foot_BeforeNone' } }
+        'Racing' { if ($ran -eq 0) { & $word 'Panel_Foot_RacingNone' } elseif ($ran -eq 1) { & $word 'Panel_Foot_RacingOne' } else { (& $word 'Panel_Foot_RacingMany') -f $ran } }
+        default {
+            if ($Facts.ContainsKey('PutBack') -and $null -ne $Facts['PutBack'] -and $Facts.ContainsKey('PutBackTotal') -and $null -ne $Facts['PutBackTotal']) { (& $word 'Panel_Foot_Done') -f $Facts['PutBack'], $Facts['PutBackTotal'] } else { '' }
+        }
+    }
+    return [pscustomobject]@{
+        Title    = (& $word 'Panel_Title')
+        Intro    = (& $word $(if ($byGroup.ContainsKey('apps') -and $Phase -in @('Racing', 'Done')) { 'Panel_Intro_{0}Apps' -f $Phase } else { 'Panel_Intro_{0}' -f $Phase }))
+        Phase    = $Phase
+        Group    = @($groups)
+        Total    = $total
+        ShowAll  = ((& $word 'Panel_ShowAll') -f $total)
+        ShowFewer = (& $word 'Panel_ShowFewer')
+        Footer   = $foot
+    }
+}
+
+function Get-ChangesPanelPhase {
+    <# The phase of the panel for a state of the main screen. Pure. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)] [string] $State)
+    switch ($State) {
+        'Racing' { return 'Racing' }
+        'PuttingBack' { return 'Racing' }
+        'Unfinished' { return 'Racing' }
+        'DoneBad' { return 'Racing' }
+        'DoneGood' { return 'Done' }
+        'QuietAgain' { return 'Done' }
+        default { return 'Before' }
+    }
+}
+
+function Show-ChangesPanel {
+    <#
+        .SYNOPSIS
+        Builds the groups of the panel in the window from a panel model (Get-SimRigChangesPanel) and shows it, or hides it. The group
+        rows are made here, in code: a header button with a chevron, the name, the count, the description and the pill; the items are
+        in two columns under it, shown by a click on the header and hidden by another. Safe with no window.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] $Panel, [bool] $Visible = $true)
+    $overlay = Get-SimRigViewElement -Name 'PanelOverlay'
+    if ($null -eq $overlay) { return }
+    if (-not $Visible -or $null -eq $Panel) { $overlay.Visibility = [System.Windows.Visibility]::Collapsed; return }
+    $anchor = Get-SimRigViewElement -Name 'TxtPanelTitle'
+    $text = { param([string] $Name, [string] $Value) $e = Get-SimRigViewElement -Name $Name; if ($null -ne $e) { $e.Text = $Value } }
+    & $text 'TxtPanelTitle' $Panel.Title
+    & $text 'TxtPanelIntro' $Panel.Intro
+    & $text 'TxtPanelFoot' $Panel.Footer
+    $showAll = Get-SimRigViewElement -Name 'BtnPanelShowAll'
+    if ($null -ne $showAll) { $showAll.Content = $Panel.ShowAll; $showAll.Tag = 'all' }
+    $groupHost = Get-SimRigViewElement -Name 'PanelGroups'
+    if ($null -ne $groupHost) {
+        $groupHost.Children.Clear()
+        $secondary = $anchor.TryFindResource('TextFillColorSecondaryBrush')
+        $stroke = $anchor.TryFindResource('ControlStrokeColorDefaultBrush')
+        $pillBrush = {
+            param([string] $Color)
+            switch ($Color) { 'Blue' { $anchor.TryFindResource('AccentFillColorDefaultBrush') } 'Green' { $anchor.TryFindResource('SystemFillColorSuccessBrush') } default { $secondary } }
+        }
+        foreach ($g in @($Panel.Group)) {
+            $block = [System.Windows.Controls.StackPanel]::new()
+            $block.Margin = [System.Windows.Thickness]::new(0, 0, 0, 2)
+            $header = [System.Windows.Controls.Button]::new()
+            $header.HorizontalContentAlignment = [System.Windows.HorizontalAlignment]::Stretch
+            $header.Background = [System.Windows.Media.Brushes]::Transparent
+            $header.BorderThickness = [System.Windows.Thickness]::new(0, 1, 0, 0)
+            if ($null -ne $stroke) { $header.BorderBrush = $stroke }
+            $row = [System.Windows.Controls.Grid]::new()
+            foreach ($w in @('Auto', '*', 'Auto')) {
+                $c = [System.Windows.Controls.ColumnDefinition]::new()
+                $c.Width = if ($w -eq '*') { [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star) } else { [System.Windows.GridLength]::Auto }
+                [void]$row.ColumnDefinitions.Add($c)
+            }
+            $chev = [System.Windows.Controls.TextBlock]::new()
+            $chev.Text = [string][char]0x25B8; $chev.Margin = [System.Windows.Thickness]::new(0, 2, 10, 0); $chev.FontSize = 12
+            [System.Windows.Controls.Grid]::SetColumn($chev, 0)
+            $mid = [System.Windows.Controls.StackPanel]::new()
+            [System.Windows.Controls.Grid]::SetColumn($mid, 1)
+            $nameBlock = [System.Windows.Controls.TextBlock]::new()
+            $nameBlock.Text = if ($g.Name) { '{0} ({1})' -f $g.Name, $g.Count } else { '({0})' -f $g.Count }
+            $nameBlock.FontWeight = [System.Windows.FontWeights]::SemiBold; $nameBlock.FontSize = 14; $nameBlock.TextWrapping = [System.Windows.TextWrapping]::Wrap
+            $descBlock = [System.Windows.Controls.TextBlock]::new()
+            $descBlock.Text = $g.Desc; $descBlock.FontSize = 12; $descBlock.TextWrapping = [System.Windows.TextWrapping]::Wrap
+            if ($null -ne $secondary) { $descBlock.Foreground = $secondary }
+            [void]$mid.Children.Add($nameBlock); [void]$mid.Children.Add($descBlock)
+            # A pill is a Border with a background and a rounded corner (the design), not coloured text (review P6 notes).
+            $pillText = [System.Windows.Controls.TextBlock]::new()
+            $pillText.Text = $g.Pill.Text; $pillText.FontSize = 12; $pillText.FontWeight = [System.Windows.FontWeights]::SemiBold
+            $pill = [System.Windows.Controls.Border]::new()
+            $pill.CornerRadius = [System.Windows.CornerRadius]::new(11); $pill.Padding = [System.Windows.Thickness]::new(10, 2, 10, 2)
+            $pill.Margin = [System.Windows.Thickness]::new(10, 0, 0, 0); $pill.VerticalAlignment = [System.Windows.VerticalAlignment]::Top
+            $b = & $pillBrush $g.Pill.Color
+            if ($null -ne $b) { $pill.Background = $b }
+            # White on every pill (review P6 round 2, nit 1: both branches were the same).
+            $pillText.Foreground = [System.Windows.Media.Brushes]::White
+            $pill.Child = $pillText
+            [System.Windows.Controls.Grid]::SetColumn($pill, 2)
+            [void]$row.Children.Add($chev); [void]$row.Children.Add($mid); [void]$row.Children.Add($pill)
+            $header.Content = $row
+            $items = [System.Windows.Controls.Primitives.UniformGrid]::new()
+            $items.Columns = 2; $items.Visibility = [System.Windows.Visibility]::Collapsed; $items.Margin = [System.Windows.Thickness]::new(22, 0, 0, 10)
+            foreach ($it in @($g.Item)) {
+                $t = [System.Windows.Controls.TextBlock]::new()
+                $t.Text = $it.Text; $t.FontSize = 12; $t.Margin = [System.Windows.Thickness]::new(0, 2, 12, 2); $t.TextWrapping = [System.Windows.TextWrapping]::Wrap
+                if ($it.Protected) { $t.FontStyle = [System.Windows.FontStyles]::Italic; if ($null -ne $secondary) { $t.Foreground = $secondary } }
+                [void]$items.Children.Add($t)
+            }
+            # One click opens the items, the next closes them. The closure holds the two elements, so it calls no function.
+            $toggle = {
+                if ($items.Visibility -eq [System.Windows.Visibility]::Visible) { $items.Visibility = [System.Windows.Visibility]::Collapsed; $chev.Text = [string][char]0x25B8 }
+                else { $items.Visibility = [System.Windows.Visibility]::Visible; $chev.Text = [string][char]0x25BE }
+            }.GetNewClosure()
+            $header.Add_Click($toggle)
+            [void]$block.Children.Add($header); [void]$block.Children.Add($items)
+            [void]$groupHost.Children.Add($block)
+        }
+    }
+    $overlay.Visibility = [System.Windows.Visibility]::Visible
+}
+
+function Invoke-ChangesPanelOpen {
+    <# "Show all N items" opens every group; "Show fewer" closes them. #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param([bool] $Open)
+    if (-not $PSCmdlet.ShouldProcess('the groups of the panel', 'open or close')) { return }
+    $groupHost = Get-SimRigViewElement -Name 'PanelGroups'
+    if ($null -eq $groupHost) { return }
+    foreach ($block in @($groupHost.Children)) {
+        if ($block.Children.Count -lt 2) { continue }
+        $items = $block.Children[1]
+        $items.Visibility = if ($Open) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+        $chev = $block.Children[0].Content.Children[0]
+        $chev.Text = if ($Open) { [string][char]0x25BE } else { [string][char]0x25B8 }
+    }
+}
+
+function Show-MainClock {
+    <# The race time on the ring, once a second. Only the centre text changes. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [int] $Seconds)
+    $e = Get-SimRigViewElement -Name 'TxtRingCenter'
+    if ($null -eq $e) { return }
+    $clock = if ($Seconds -ge 3600) { '{0}:{1:00}:{2:00}' -f [int][Math]::Floor($Seconds / 3600), [int][Math]::Floor(($Seconds % 3600) / 60), ($Seconds % 60) }
+    else { '{0:00}:{1:00}' -f [int][Math]::Floor($Seconds / 60), ($Seconds % 60) }
+    $e.Text = $clock
+}
+
+function Show-DetailsOverlay {
+    <# Opens the details (the check list, the session list and the timeline) over the main screen, or closes it. #>
+    [CmdletBinding()]
+    param([bool] $Visible = $true)
+    $o = Get-SimRigViewElement -Name 'DetailsOverlay'
+    if ($null -eq $o) { return }
+    $o.Visibility = $(if ($Visible) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed })
+    if ($Visible -and (Test-Path variable:script:SimRigStrings) -and $null -ne $script:SimRigStrings) {
+        $t = Get-SimRigViewElement -Name 'TxtDetailsTitle'
+        if ($null -ne $t) { $t.Text = [string]$script:SimRigStrings['Main_Details_Title'] }
+        $c = Get-SimRigViewElement -Name 'BtnDetailsClose'
+        if ($null -ne $c) { $c.Content = [string]$script:SimRigStrings['Main_Details_Close'] }
+    }
+}
+
+function Invoke-MainScreenRefresh {
+    <# Shows the main screen again for the last mode, after a fact changed (the logs reached the share). #>
+    [CmdletBinding()]
+    param()
+    if ($script:MainLastMode) { Invoke-MainScreenUpdate -Mode ([string]$script:MainLastMode) }
+}
+
+function Invoke-MainScreenUpdate {
+    <#
+        .SYNOPSIS
+        Works out the state of the main screen from a button mode and the facts that the controller left, and shows it.
+        Called by Show-ButtonSet, so each place that sets the buttons sets the screen too. It never throws: the main
+        screen is a view, and a fault in it must not stop a restore.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Mode)
+    $script:MainLastMode = $Mode
+    try {
+        if ($null -eq (Get-SimRigViewElement -Name 'BtnMain')) { return }
+        if (-not (Test-Path variable:script:SimRigStrings) -or $null -eq $script:SimRigStrings) { return }
+        $unfinished = ($script:MainFacts.ContainsKey('Unfinished') -and $script:MainFacts['Unfinished'] -eq $true)
+        $state = Get-MainScreenState -Mode $Mode -BusyKind $script:MainBusyKind -Unfinished $unfinished
+        $screen = Get-SimRigMainScreen -State $state -Text $script:SimRigStrings -Facts $script:MainFacts
+        Show-MainScreen -Screen $screen
+        # An open panel follows the state (review P6 notes): it keeps no old phase.
+        if ($null -ne (Get-Command -Name Update-ChangesPanel -ErrorAction SilentlyContinue)) { Update-ChangesPanel }
+    }
+    catch { Write-Verbose ('Invoke-MainScreenUpdate: {0}' -f $_.Exception.Message) }
 }
 
 function Get-ButtonModeAccent {
@@ -1522,7 +2475,7 @@ function Get-ButtonModeAccent {
     [OutputType([string])]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet('Preflight', 'NotReady', 'NotReadyGpu', 'Busy', 'Watching', 'Restored', 'RestoredRed', 'Pushed')]
+        [ValidateSet('Preflight', 'NotReady', 'NotReadyGpu', 'Busy', 'Watching', 'Restored', 'RestoredRed', 'Pushed', 'QuietAgain')]
         [string] $Mode
     )
 
@@ -1905,8 +2858,8 @@ function Hide-V42Screen {
         'ScreenMain', which is not in its ValidateSet, so the call threw and the card
         stayed on screen.
 
-        This is the way off, and nothing more. Which screens can be REACHED, and from
-        where, is a v4.3 question (C1).
+        This is the way off. The six screens are reached from the More menu and from the first run (beta.2 P6b, item C1),
+        and each has a Back button that comes here through Show-Screen -Name ScreenHome.
     #>
     [CmdletBinding()]
     param()
@@ -1926,9 +2879,12 @@ function Show-Screen {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet('ScreenFirstRun', 'ScreenMyPc', 'ScreenGaps', 'ScreenScore', 'ScreenShare', 'ScreenAbout')]
+        [ValidateSet('ScreenHome', 'ScreenFirstRun', 'ScreenMyPc', 'ScreenGaps', 'ScreenScore', 'ScreenShare', 'ScreenAbout')]
         [string]$Name
     )
+
+    # ScreenHome is no screen: it shows the main screen, so each of the six has a way back (review P6b, item C1).
+    if ($Name -eq 'ScreenHome') { Hide-V42Screen; return }
 
     foreach ($screenName in $script:ScreenNames) {
         $screen = Get-SimRigViewElement -Name $screenName

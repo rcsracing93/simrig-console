@@ -165,7 +165,7 @@ function Get-SoftwareUninstallEntry {
     $rows = foreach ($p in $paths) {
         try {
             Get-ItemProperty -Path $p -ErrorAction Stop |
-                Where-Object { $_.DisplayName } |
+                Where-Object { $null -ne $_.PSObject.Properties['DisplayName'] -and $_.DisplayName } |
                 Select-Object DisplayName, DisplayVersion, Publisher
         }
         catch {
@@ -249,8 +249,8 @@ function Get-SoftwareIRacingPathCandidate {
     $candidate = New-Object System.Collections.Generic.List[object]
     try {
         $entry = Get-ItemProperty -Path 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction Stop |
-            Where-Object { $_.DisplayName -eq 'iRacing' } | Select-Object -First 1
-        if ($null -ne $entry -and $entry.InstallLocation) {
+            Where-Object { $null -ne $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq 'iRacing' } | Select-Object -First 1
+        if ($null -ne $entry -and $null -ne $entry.PSObject.Properties['InstallLocation'] -and $entry.InstallLocation) {
             $candidate.Add([pscustomobject]@{ Path = $entry.InstallLocation; Exists = (Test-Path -LiteralPath $entry.InstallLocation); Source = 'registry Uninstall InstallLocation' })
         }
     }

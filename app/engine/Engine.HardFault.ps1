@@ -499,11 +499,39 @@ function Get-SimRigHardFaultKernelFlag {
     #>
     [CmdletBinding()]
     [OutputType([hashtable])]
-    param()
+    param(
+        # beta.2 item 5 (b): without FILE_IO and FILE_IO_INIT. Those two flags record every file read and write, which the hard-fault
+        # report (-a hardfault: NumFaults, TotalBytes, Process, FileName) does not read, and they are the largest part of the trace. Not
+        # confirmed on Windows, because xperf cannot be run here: the P8 self-test runs this set, converts it and grades the report. The
+        # default stays the set of the rig capture of 2026-09-27 until that run says the report is the same.
+        [switch] $Reduced
+    )
     return @{
-        Flags     = 'PROC_THREAD+LOADER+HARD_FAULTS+FILENAME+FILE_IO+FILE_IO_INIT'
+        Flags     = $(if ($Reduced) { 'PROC_THREAD+LOADER+HARD_FAULTS+FILENAME' } else { 'PROC_THREAD+LOADER+HARD_FAULTS+FILENAME+FILE_IO+FILE_IO_INIT' })
         StackWalk = 'HardFault'
     }
+}
+
+function Get-SimRigTraceEtlAction {
+    <#
+        .SYNOPSIS
+        What to do with the .etl file after a trace stop (beta.2 item 5 (d)): Delete it when the CSV report was made and it parsed, Keep it
+        when the conversion failed or the report did not parse (the file is then the only record, and it is what a person needs to look at
+        the fault). The .etl of a trace is large; the CSV and the JSON are the result. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([bool] $CsvMade, [bool] $ReportValid)
+    if ($CsvMade -and $ReportValid) { return 'Delete' }
+    return 'Keep'
+}
+
+function Get-SimRigHardFaultMaxFileMb {
+    <# The size in MB at which the circular trace file wraps. One place: the xperf command and the status bar item both read it (review P6 fix 12). #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param()
+    return 500
 }
 
 function Get-SimRigHardFaultCommand {
@@ -532,9 +560,13 @@ function Get-SimRigHardFaultCommand {
         [AllowNull()] [string] $CsvPath,
         [int] $BufferSizeKb = 1024,
         [int] $MinBuffers = 64,
-        [int] $MaxBuffers = 256
+        [int] $MaxBuffers = 256,
+        # beta.2 item 5 (a): the file is circular and no larger than this many MB, so a long stint cannot fill the disk. The oldest
+        # events go first; an interrupted trace still leaves the last stretch.
+        [int] $MaxFileMb = (Get-SimRigHardFaultMaxFileMb),
+        [switch] $Reduced
     )
-    $kernel = Get-SimRigHardFaultKernelFlag
+    $kernel = if ($Reduced) { Get-SimRigHardFaultKernelFlag -Reduced } else { Get-SimRigHardFaultKernelFlag }
     switch ($Phase) {
         'Start' {
             $argument = @(
@@ -544,7 +576,7 @@ function Get-SimRigHardFaultCommand {
                 '-MinBuffers', [string]$MinBuffers,
                 '-MaxBuffers', [string]$MaxBuffers
             )
-            if (-not [string]::IsNullOrWhiteSpace($EtlPath)) { $argument += @('-f', $EtlPath) }
+            if (-not [string]::IsNullOrWhiteSpace($EtlPath)) { $argument += @('-f', $EtlPath, '-MaxFile', [string]$MaxFileMb, '-FileMode', 'Circular') }
             return , @($argument)
         }
         'Stop' { return , @('-stop') }

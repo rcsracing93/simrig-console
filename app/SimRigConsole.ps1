@@ -30,7 +30,10 @@ param(
     # Build only, and only with -StartupReport: save one PNG of this window to this
     # path before it closes. No default path, no button, no setting. Left out, the
     # console does what it did before this switch existed.
-    [string] $StartupPicture = ''
+    [string] $StartupPicture = '',
+    # Self-test only (beta.2 item 11, P8): the BetweenSessions timeout in minutes, in place of 45, so the self-test
+    # sees the timeout restore in 2 minutes. 0 (the default, and what the shortcut runs) is the real 45 minutes.
+    [ValidateRange(0, 45)] [int] $TestSessionTimeoutMinutes = 0
 )
 
 Set-StrictMode -Version 3.0
@@ -47,16 +50,31 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Thr
 $script:ProcessStart = (Get-Process -Id $PID).StartTime
 $script:StartupMark = [ordered]@{ ScriptStart = (Get-Date) }
 $script:StartupDone = $false
+# The folder of this script, for a function that is tested outside it (where $PSScriptRoot is empty).
+$script:ConsoleDir = $PSScriptRoot
+function Write-StartupMark {
+    <# beta.2 item 15: a named startup mark (seconds from process start, in the startup line of the log). A name is marked once. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Name)
+    if (-not $script:StartupMark.Contains($Name)) { $script:StartupMark[$Name] = Get-Date }
+}
 # v4.1: the console applies the GPU interrupt steering itself when the policy is
 # orphaned, once per start (Rick 2026-09-20, Fable F.3 finding 1).
 $script:GpuAutoFixDone = $false
 $script:PreflightCall = $null
+$script:ShareCopyCall = $null
+$script:ShareCopyStarted = $null
+$script:MainClockTimer = $null
+$script:MainClickAction = ''
+$script:MoreClickKey = ''
+$script:PanelShowAll = $true
 $script:PreflightTimer = $null
 
 . (Join-Path -Path $PSScriptRoot -ChildPath 'SimRig.Engine.ps1')
 . (Join-Path -Path $PSScriptRoot -ChildPath 'SimRig.Probe.ps1')
 # The append of the log of the child (Add-ConsoleChildLog), shared with RESTORE-NOW (D1 of blocker 2).
 . (Join-Path -Path $PSScriptRoot -ChildPath 'SimRig.ChildLog.ps1')
+Write-StartupMark -Name 'EngineLoaded'
 
 # -StartupPicture is refused here, before a window exists, when the request is not
 # complete. With no path given the refusal is $null and nothing below runs.
@@ -73,6 +91,7 @@ if ($StartupPicture) {
 
 $viewPart = Join-Path -Path $PSScriptRoot -ChildPath 'SimRigConsole.View.ps1'
 if (Test-Path -LiteralPath $viewPart) { . $viewPart }
+Write-StartupMark -Name 'ViewLoaded'
 
 # v4.2 part files. Strings first, because every screen asks it for a caption
 # (G-19: no user-visible literal lives in the view or here). Then the engine and
@@ -90,6 +109,8 @@ foreach ($dir in @('engine', 'discover')) {
         }
     }
 }
+
+Write-StartupMark -Name 'PartsLoaded'
 
 # Files whose SHA-256 must match VERSIONS.md (preflight "Script integrity").
 # One list, derived from what the installer ships - see Get-SimRigHashFileName.
@@ -125,6 +146,13 @@ $script:S = @{
     SimGoneAt = $null; SessionPhase = 'Racing'
     LatencyMonFile = $null; PushedTo = $null; BundleCheck = $null; Busy = $false
     LaunchMode = 'IRacing'; PreMode = 'Preflight'
+    # Race anyway: the unfinished session whose snapshot is the baseline of this one, or $null.
+    BaselineSessionDir = $null
+    # The sim has been gone with the UI open since this time (an unbroken stay), or $null. At more than 45
+    # minutes the console restores (Get-SimRigBetweenSessionsTimeout).
+    BetweenSince = $null
+    # That restore was the timeout's, and the poll that offers Quiet again if the sim starts.
+    TimeoutRestore = $false; QuietAgainTimer = $null
     TuningDir = $null
     # The hard-fault trace runs across a whole stint, so the console has to
     # remember that one is going rather than infer it.
@@ -266,14 +294,18 @@ function Invoke-ElevatedStep {
         [switch] $WhatIfRun,
         [Parameter(Mandatory)] [scriptblock] $OnDone,
         [Parameter(Mandatory)] [string] $ModeOnCancel,
-        [AllowNull()] [string] $GpuScope
+        [AllowNull()] [string] $GpuScope,
+        # Quiet only, Race anyway: the unfinished session whose snapshot is the baseline.
+        [AllowNull()] [string] $BaselineSessionDir,
+        # Called after the step did not start (the Windows prompt was answered No): says what to do next (review P5 fix 1).
+        [AllowNull()] [scriptblock] $OnCancel = $null
     )
     $rid = [guid]::NewGuid().ToString()
     # G-12: this console is unelevated and runs as the racer, so its SID is the one
     # the child must write. Read here rather than in the child, where the answer
     # would be whoever's credentials were typed at the prompt.
     $argLine = Get-ActionArgument -ActionsScript $script:ActionsScript -Operation $Operation -RequestId $rid `
-        -SessionDir $SessionDir -Only $OnlyId -WhatIfRun:$WhatIfRun -UserSid $script:UserSid -GpuScope $GpuScope
+        -SessionDir $SessionDir -Only $OnlyId -WhatIfRun:$WhatIfRun -UserSid $script:UserSid -GpuScope $GpuScope -BaselineSessionDir $BaselineSessionDir
     $resultPath = Get-ActionResultPath -ResultDir $script:Paths.Results -Operation $Operation -RequestId $rid
     Write-ConsoleLog ("{0} -> {1} {2}" -f $Operation, $script:Pwsh, $argLine)
     $splat = @{ FilePath = $script:Pwsh; ArgumentList = $argLine; PassThru = $true; WindowStyle = 'Hidden' }
@@ -284,17 +316,46 @@ function Invoke-ElevatedStep {
         Show-Banner -Kind Bad -Title 'Nothing changed' -Text ('The elevated step did not start ({0}). If you pressed No on the Windows prompt, that is why.' -f $_.Exception.Message)
         Show-ButtonSet -Mode $ModeOnCancel
         $script:S.Busy = $false
+        if ($null -ne $OnCancel) { & $OnCancel }
         return
     }
     $script:S.Busy = $true
+    # Design C: "Getting Windows ready..." for a change, "Putting Windows back..." for a restore. The count comes from the progress file (P5.6).
+    $script:MainBusyKind = if (@('Restore', 'Undo', 'Fix', 'Deadman') -contains $Operation) { 'PuttingBack' } else { 'Changing' }
+    Add-MainScreenFact -Key 'Step' -Value $null
+    Add-MainScreenFact -Key 'Total' -Value $null
     Show-ButtonSet -Mode Busy
     # One elevated step at a time (Busy). Its state lives in $script:Pending, not in a
     # closure: a GetNewClosure() scriptblock cannot see this script's functions.
     $timer = [System.Windows.Threading.DispatcherTimer]::new()
     $timer.Interval = [TimeSpan]::FromMilliseconds(500)
-    $script:Pending = @{ Proc = $proc; Timer = $timer; Started = (Get-Date); ResultPath = $resultPath; RequestId = $rid; Operation = $Operation; OnDone = $OnDone }
+    # The estimate of the steps, for "12 of 55" (design C): a quiet has a step for each item and two of its own, a restore one for each item.
+    $estimate = @($script:Items).Count + $(if ($Operation -eq 'Quiet') { 2 } else { 0 })
+    $script:Pending = @{ Proc = $proc; Timer = $timer; Started = (Get-Date); ResultPath = $resultPath; RequestId = $rid; Operation = $Operation; OnDone = $OnDone; Estimate = $estimate; LastStep = $null }
     $timer.Add_Tick({ Invoke-UiSafe -What 'elevated step' -Action { Complete-ElevatedStep } })
     $timer.Start()
+}
+
+function Show-ElevatedProgress {
+    <#
+        Design C, P5.6: while the elevated step runs, read the log that the child writes (it is open for reading by the parent) and
+        show "n of m". A log that cannot be read, or is not there yet, is no number and no error: the screen shows the words only.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [hashtable] $Pending)
+    try {
+        $logPath = Get-ActionChildLogPath -ResultDir $script:Paths.Results -Operation $Pending.Operation -RequestId $Pending.RequestId
+        if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) { return }
+        $stream = [System.IO.FileStream]::new($logPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try { $text = [System.IO.StreamReader]::new($stream).ReadToEnd() } finally { $stream.Dispose() }
+        $progress = Get-SimRigStepProgress -LogText $text -EstimatedTotal ([int]$Pending.Estimate)
+        if ($progress.Step -eq $Pending.LastStep) { return }
+        $Pending.LastStep = $progress.Step
+        Add-MainScreenFact -Key 'Step' -Value $progress.Step
+        Add-MainScreenFact -Key 'Total' -Value $progress.Total
+        Invoke-MainScreenUpdate -Mode 'Busy'
+    }
+    catch { Write-Verbose ('Show-ElevatedProgress: {0}' -f $_.Exception.Message) }
 }
 
 function Complete-ElevatedStep {
@@ -304,7 +365,7 @@ function Complete-ElevatedStep {
     $p = $script:Pending
     if ($null -eq $p) { return }
     $timedOut = ((Get-Date) - $p.Started).TotalMinutes -gt 10
-    if (-not $p.Proc.HasExited -and -not $timedOut) { return }
+    if (-not $p.Proc.HasExited -and -not $timedOut) { Show-ElevatedProgress -Pending $p; return }
     $p.Timer.Stop()
     $script:Pending = $null
     $code = if ($p.Proc.HasExited) { $p.Proc.ExitCode } else { 'timeout after 10 min' }
@@ -321,7 +382,15 @@ function Complete-ElevatedStep {
     }
     Write-ConsoleLog ("{0} finished: exit {1}{2}" -f $p.Operation, $code, $(if ($failure) { " - $failure" } else { '' }))
     $script:S.Busy = $false
-    & $p.OnDone $result $failure
+    try { & $p.OnDone $result $failure }
+    catch {
+        # A result with a verdict is a restore that ran. Whatever the follow-up code threw, it is
+        # not "elevated step failed" (Invoke-UiSafe would say that), so it is a warning and the
+        # verdict still picks the buttons. Anything else keeps the old behaviour.
+        $verdict = Get-KnownGoodField -Entry $result -Name 'Verdict'
+        if ($null -eq $verdict) { throw }
+        Write-RestoreWarn -Stage ('{0} follow-up' -f $p.Operation) -ErrorRecord $_ -Mode (Get-SimRigRestoreEndMode -Verdict $verdict)
+    }
 }
 
 # --------------------------------------------------------------------------
@@ -338,9 +407,9 @@ function Invoke-PreflightRun {
     [CmdletBinding()]
     param()
     if ($null -ne $script:PreflightCall) { return }
-    Show-Heading -Title 'Preflight' -Subtitle 'Checking Windows - reading every setting back...'
-    Show-StepState -Step 1 -State Current -Text 'reading'
-    Show-Banner -Kind Info -Title 'Checking Windows' -Text 'Reading services, tasks, registry, GPU policy and iRacing files. This takes a few seconds.'
+    # Design C: the screen says "Checking your PC..." from the busy kind. No banner says it again.
+    $script:MainBusyKind = 'Checking'
+    Add-MainScreenFact -Key 'Unfinished' -Value $false
     Show-ButtonSet -Mode Busy
     $files = @((Join-Path $PSScriptRoot 'SimRig.Engine.ps1'), (Join-Path $PSScriptRoot 'SimRig.Probe.ps1'))
     $script:PreflightCall = Start-SimRigBackgroundCall -ScriptFile $files -Command 'Get-SimRigPreflightFact' -Parameter @{
@@ -380,18 +449,19 @@ function Complete-PreflightRun {
     [CmdletBinding()]
     param([Parameter(Mandatory)] [hashtable] $Fact)
     $script:S.Fact = $Fact
-    $script:S.Check = Get-PreflightCheck -Fact $script:S.Fact -KnownGood $script:PreflightValue -QuietItem $script:Items -Machine $script:Machine `
-        -TuningState $script:TuningSupport.State
-    $script:S.Summary = Get-PreflightSummary -Check $script:S.Check
+    $checked = Get-PreflightCheck -Fact $script:S.Fact -KnownGood $script:PreflightValue -QuietItem $script:Items -Machine $script:Machine `
+        -TuningState $script:TuningSupport.State -OllamaFixText (Get-SimRigString -Key 'Ollama_FixLine') -PreflightText (Get-SimRigPreflightText)
+    # beta.2 P5 (design C): each row gets its plain wording and its safe-to-ignore flag; a failed row that is safe is a note, not a block.
+    # Assign, then use: Add-PreflightPlainField returns the comma form.
+    $plainRows = Add-PreflightPlainField -Check $checked -Plain (Get-KnownGoodField -Entry $script:PreflightValue -Name 'Plain')
+    $script:S.Check = $plainRows
+    $script:S.Summary = Get-PreflightSummaryWithNote -Check $script:S.Check
     $banner = Get-PreflightBanner -Summary $script:S.Summary -Check $script:S.Check
     Write-ConsoleLog ("preflight: {0}" -f $script:S.Summary.Line)
-
-    $title = if ($script:S.Summary.Ready) { 'Ready to race' } else { 'Not ready' }
-    # RF-3c: the subtitle says the count. The log line above and the startup report
-    # have Summary.Line, which names each failed check.
-    Show-Heading -Title $title -Subtitle (Get-PreflightSubtitle -Summary $script:S.Summary)
-    Show-StepState -Step 1 -State $(if ($script:S.Summary.Ready) { 'Current' } else { 'Failed' }) -Text $(if ($script:S.Summary.Ready) { 'READY' } else { 'NOT READY' })
-    foreach ($n in 2..5) { Show-StepState -Step $n -State Waiting -Text '' }
+    $mainFact = Get-SimRigPreflightMainFact -Check $script:S.Check -Summary $script:S.Summary
+    foreach ($key in @($mainFact.Keys)) { Add-MainScreenFact -Key $key -Value $mainFact[$key] }
+    Add-MainScreenFact -Key 'CheckedAt' -Value (Get-Date).ToString('HH:mm')
+    Add-MainScreenFact -Key 'IRacing' -Value 'not running'
     # Causes row 21 (the Cowork note of 2026-10-04, three conditions; Rick's "go for row 21"): after
     # the check that a green Apply or Undo started, the banner of that run shows again, and after an
     # Apply the row with the path of UNDO-BY-HAND.txt is the first row. The heading and the step state
@@ -399,27 +469,32 @@ function Complete-PreflightRun {
     $runBanner = $script:S.RunBanner
     $script:S.RunBanner = $null
     # Assign, then wrap: the function returns the comma form.
-    $checkRows = ConvertTo-PreflightViewRow -Check $script:S.Check
+    # Design C: the details list is the problems as sentences, with one line for the rest ("Details: 113 OK, 37 recorded").
+    $checkRows = ConvertTo-PreflightDetailRow -Check $script:S.Check -Text $script:SimRigStrings -ShowAll:([bool]$script:S['DetailsAll'])
+    Set-DetailsAllLink
     if ($null -ne $runBanner) {
         Show-Banner -Kind Ok -Title $runBanner.Title -Text $runBanner.Text
         if ($null -ne $runBanner.Row) { $checkRows = @($runBanner.Row) + @($checkRows) }
     }
-    else { Show-Banner -Kind $banner.Kind -Title $banner.Title -Text $banner.Text }
+    # Design C: no banner says "Ready" or "Not ready" again; the screen has it. A failure of the check itself still has its banner.
     Show-CheckRow -Title 'Checks' -Row @($checkRows)
-    Show-SideKey -Title 'This session' -Row @(
-        [pscustomobject]@{ Key = 'Quiet list'; Value = ('{0} items' -f @($script:Items).Count) }
-        [pscustomobject]@{ Key = 'Snapshot'; Value = 'taken before the quiet' }
-        [pscustomobject]@{ Key = 'Restore'; Value = 'at session end, or at next sign-in' }
-        [pscustomobject]@{ Key = 'Race watch'; Value = 'event logs every 15 s, no action' }
-        [pscustomobject]@{ Key = 'Report'; Value = 'v4-report.json' }
+    Show-SideKey -Title (Get-SimRigString -Key 'Side_ThisSession_Title') -Row @(
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_List_Key'); Value = ((Get-SimRigString -Key 'Side_List_Value') -f @($script:Items).Count) }
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_Saved_Key'); Value = (Get-SimRigString -Key 'Side_Saved_Value') }
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_Back_Key'); Value = (Get-SimRigString -Key 'Side_Back_Value') }
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_Watch_Key'); Value = (Get-SimRigString -Key 'Side_Watch_Value') }
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_Report_Key'); Value = 'v4-report.json' }
     )
     Show-Verdict -Text '' -Green $null
     Show-StatusLine
     $script:S.PreMode = $banner.Mode
     Show-ButtonSet -Mode $banner.Mode
     if (-not $script:StartupDone) { Complete-Startup }
+    # beta.2 P5.8 (C3, Rick's design C): nothing opens by itself when the check ends. The record is still written first; the ask of the GPU
+    # steering fix now comes from the first click of Start (Invoke-StartSession), so a person has clicked before a box opens.
     Write-SteeringRecord
-    Invoke-GpuSteeringAutoFix
+    # beta.2 P6b, item C1: the first-run card, once, after the first check.
+    Show-FirstRunIfNeeded
 }
 
 function Write-SteeringRecord {
@@ -479,7 +554,14 @@ function Complete-Startup {
             # RF-3. The sizes that the window has now, after the layout pass of the
             # picture. A script cannot read a picture, so the build run checks these
             # numbers and a person looks at the picture.
-            $doc['Layout'] = Get-StartupLayout
+            $layout = Get-StartupLayout
+            # P9.2: the check list is on the details screen (design C). The main screen is measured and pictured first,
+            # then the app's own "Show details" link opens that screen, and its list is measured. The window closes next.
+            $layout['DetailsOpened'] = Open-StartupDetailView
+            $detail = Get-StartupDetailLayout
+            foreach ($key in $detail.Keys) { $layout[$key] = $detail[$key] }
+            Write-ConsoleLog ('startup layout: {0}' -f (($layout.Keys | ForEach-Object { '{0}={1}' -f $_, ($layout[$_] -join ',') }) -join ' '))
+            $doc['Layout'] = $layout
         }
         [System.IO.File]::WriteAllText($StartupReport, ($doc | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
         $window.Close()
@@ -508,8 +590,9 @@ function Get-StartupLayoutAncestor {
 function Test-StartupTextCut {
     <#
         .SYNOPSIS
-        True when a one-line text block shows less than its full text: the text is
-        wider than the space that the block got. Build only.
+        True when a text block shows less than its full text: the text is wider than
+        the space that the block got, or, for a block that wraps, higher than it.
+        Build only.
 
         .DESCRIPTION
         It measures a second text block with the same text and the same font, with
@@ -534,39 +617,99 @@ function Test-StartupTextCut {
     $probe.FontWeight = $Element.FontWeight
     $probe.FontStyle = $Element.FontStyle
     $probe.FontStretch = $Element.FontStretch
-    $probe.Measure([System.Windows.Size]::new([double]::PositiveInfinity, [double]::PositiveInfinity))
     $slot = [System.Windows.Controls.Primitives.LayoutInformation]::GetLayoutSlot($Element)
     $room = $slot.Width - $Element.Margin.Left - $Element.Margin.Right
+    # P9.2: the title and the line of the main screen wrap. A wrapped text is measured at the width that it got (its
+    # MaxWidth when that is less), and is cut when it needs more height than it got.
+    $wraps = [string]$Element.TextWrapping -in @('Wrap', 'WrapWithOverflow')
+    $width = [double]::PositiveInfinity
+    if ($wraps) {
+        $width = [Math]::Max(0.0, $room)
+        if ($Element.MaxWidth -gt 0 -and $Element.MaxWidth -lt $width) { $width = $Element.MaxWidth }
+        $probe.TextWrapping = $Element.TextWrapping
+    }
+    $probe.Measure([System.Windows.Size]::new($width, [double]::PositiveInfinity))
+    if ($probe.DesiredSize.Width -gt ($room + 1.0)) { return $true }
+    if (-not $wraps) { return $false }
+    return [bool]($probe.DesiredSize.Height -gt ($slot.Height - $Element.Margin.Top - $Element.Margin.Bottom + 1.0))
+}
+
+function Test-StartupButtonCut {
+    <#
+        .SYNOPSIS
+        True when the text of a button is wider than the room that the button got, inside its margin and padding. Build only.
+
+        .DESCRIPTION
+        The room is the layout slot, not ActualWidth: a button that is too wide for its parent is arranged at its full
+        width and then clipped, so ActualWidth never says that it is cut (the same trap as in Test-StartupTextCut).
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)] [object] $Element)
+
+    $probe = [System.Windows.Controls.TextBlock]::new()
+    $probe.Text = [string]$Element.Content
+    $probe.FontFamily = $Element.FontFamily
+    $probe.FontSize = $Element.FontSize
+    $probe.FontWeight = $Element.FontWeight
+    $probe.FontStyle = $Element.FontStyle
+    $probe.FontStretch = $Element.FontStretch
+    $probe.Measure([System.Windows.Size]::new([double]::PositiveInfinity, [double]::PositiveInfinity))
+    $slot = [System.Windows.Controls.Primitives.LayoutInformation]::GetLayoutSlot($Element)
+    $room = $slot.Width - $Element.Margin.Left - $Element.Margin.Right - $Element.Padding.Left - $Element.Padding.Right
     return [bool]($probe.DesiredSize.Width -gt ($room + 1.0))
+}
+
+function Test-StartupInWindow {
+    <#
+        .SYNOPSIS
+        True when the whole of an element is inside the window, and inside the view of the scroll area that holds it. Build only.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)] [object] $Element, [Parameter(Mandatory)] [object] $Root)
+
+    if ($Element.ActualWidth -le 0 -or $Element.ActualHeight -le 0) { return $false }
+    $own = [System.Windows.Rect]::new(0, 0, $Element.ActualWidth, $Element.ActualHeight)
+    $areas = @($Root)
+    $scroll = Get-StartupLayoutAncestor -Element $Element -Stop $null
+    if ($null -ne $scroll) { $areas += $scroll }
+    foreach ($area in $areas) {
+        $box = $Element.TransformToAncestor($area).TransformBounds($own)
+        if ($box.Left -lt -1.0 -or $box.Top -lt -1.0 -or $box.Right -gt ($area.ActualWidth + 1.0) -or $box.Bottom -gt ($area.ActualHeight + 1.0)) { return $false }
+    }
+    return $true
 }
 
 function Get-StartupLayout {
     <#
         .SYNOPSIS
-        The measured sizes of the window as it is on the screen now. Build only.
+        What the main screen shows now: what is visible, inside the window and not cut. Build only.
 
         .DESCRIPTION
-        RF-3. Called from one place, Complete-Startup, and only when -StartupPicture
-        was given. The tier B job reads these numbers and is red when the banner
-        hides the check rows, when the banner text has a narrow column, or when a
-        text is cut. It changes nothing in the window.
+        RF-3, and design C since P9.2. Called from one place, Complete-Startup, and
+        only when -StartupPicture was given. The tier B job reads these values and is
+        red when a part of the main screen is not seen, when a text is cut, when the
+        banner (only while it shows) is too big, narrow or cut, or when the More menu
+        of a PC that is not the rig has a tuning item. It changes nothing in the window.
 
         It never throws. A value that could not be measured is the text
-        'failed: reason' in place of the number, and the build run fails on that.
+        'failed: reason' in place of the value, and the build run fails on that.
 
         .OUTPUTS
         An ordered dictionary:
-          WindowWidth, WindowHeight   the content of the window
-          BannerHeight                the banner
-          BodyHeight                  the scroll area of the check list
-          BannerTextWidth             the text block of the banner
-          BannerTitleTrimmed          the banner title shows less than its text
-          BannerTextScrolls           the banner text is higher than its scroll area
-          SubtitleTrimmed             the heading subtitle shows less than its text
-          BannerButtons               the visible buttons of the banner
-          BannerButtonsInView         those that are in full inside the window
-          CheckRows                   the rows of the check list
-          CheckRowsInView             those that are in full inside the scroll area
+          WindowWidth, WindowHeight          the content of the window
+          TitleVisible, TitleInView, TitleCut    the title of the main screen
+          LineVisible, LineInView, LineCut       the one line under it
+          MainButtonVisible, MainButtonInView, MainButtonCut    the primary button
+          LinksVisible, LinksInView          the links under it (a count each)
+          ToolsBoxVisible, ToolsBoxInView    the tick box of the capture tools
+          MoreButtonVisible, MoreButtonInView    the More button
+          StatusBarVisible, StatusBarInView  the status bar
+          BarTextsVisible, BarTextsInBar     the texts of the status bar, and those inside it (a count each)
+          MoreKeys                           the items that the More menu shows on this PC
+          BannerVisible                      whether the banner shows
+          BannerHeight, BannerTextWidth, BannerTitleTrimmed, BannerTextScrolls
     #>
     [CmdletBinding()]
     param()
@@ -583,45 +726,102 @@ function Get-StartupLayout {
     $banner = Get-SimRigViewElement -Name 'Banner'
     $bannerTitle = Get-SimRigViewElement -Name 'BannerTitle'
     $bannerText = Get-SimRigViewElement -Name 'BannerText'
-    $subtitle = Get-SimRigViewElement -Name 'TxtSubtitle'
-    $list = Get-SimRigViewElement -Name 'CheckList'
-    $anyButton = Get-SimRigViewElement -Name 'BtnOpenLog'
+    $title = Get-SimRigViewElement -Name 'TxtMainTitle'
+    $line = Get-SimRigViewElement -Name 'TxtMainLine'
+    $mainButton = Get-SimRigViewElement -Name 'BtnMain'
+    $firstLink = Get-SimRigViewElement -Name 'BtnLink1'
+    $secondLink = Get-SimRigViewElement -Name 'BtnLink2'
+    $tools = Get-SimRigViewElement -Name 'ChkTools'
+    $more = Get-SimRigViewElement -Name 'BtnMore'
+    $bar = Get-SimRigViewElement -Name 'StatusBar'
+    $barText = @(foreach ($name in 'BarStep0', 'BarStep1', 'BarStep2', 'BarStep3', 'BarPillText', 'BarItem1', 'BarItem2', 'BarItem3') { Get-SimRigViewElement -Name $name })
 
     & $measure 'WindowWidth' { & $round $root.ActualWidth }
     & $measure 'WindowHeight' { & $round $root.ActualHeight }
-    & $measure 'BannerHeight' { & $round $banner.ActualHeight }
-    & $measure 'BodyHeight' {
-        $scroll = Get-StartupLayoutAncestor -Element $list -Stop $null
-        if ($null -eq $scroll) { throw 'the check list has no scroll area' }
-        & $round $scroll.ActualHeight
+    & $measure 'TitleVisible' { [bool]$title.IsVisible }
+    & $measure 'TitleInView' { Test-StartupInWindow -Element $title -Root $root }
+    & $measure 'TitleCut' { Test-StartupTextCut -Element $title }
+    & $measure 'LineVisible' { [bool]$line.IsVisible }
+    & $measure 'LineInView' { Test-StartupInWindow -Element $line -Root $root }
+    & $measure 'LineCut' { Test-StartupTextCut -Element $line }
+    & $measure 'MainButtonVisible' { [bool]$mainButton.IsVisible }
+    & $measure 'MainButtonInView' { Test-StartupInWindow -Element $mainButton -Root $root }
+    & $measure 'MainButtonCut' { Test-StartupButtonCut -Element $mainButton }
+    & $measure 'LinksVisible' { @(@($firstLink, $secondLink) | Where-Object { $_.IsVisible }).Count }
+    & $measure 'LinksInView' { @(@($firstLink, $secondLink) | Where-Object { $_.IsVisible -and (Test-StartupInWindow -Element $_ -Root $root) }).Count }
+    & $measure 'ToolsBoxVisible' { [bool]$tools.IsVisible }
+    & $measure 'ToolsBoxInView' { Test-StartupInWindow -Element $tools -Root $root }
+    & $measure 'MoreButtonVisible' { [bool]$more.IsVisible }
+    & $measure 'MoreButtonInView' { Test-StartupInWindow -Element $more -Root $root }
+    & $measure 'StatusBarVisible' { [bool]$bar.IsVisible }
+    & $measure 'StatusBarInView' { Test-StartupInWindow -Element $bar -Root $root }
+    # A bar that is in the window can still clip a text of its own: each text that shows must be inside the bar.
+    & $measure 'BarTextsVisible' { @($barText | Where-Object { $_.IsVisible -and $_.Text }).Count }
+    & $measure 'BarTextsInBar' { @($barText | Where-Object { $_.IsVisible -and $_.Text -and (Test-StartupInWindow -Element $_ -Root $bar) }).Count }
+    # The menu is not opened: the same function that builds it says which items show. Assign first (the comma form).
+    & $measure 'MoreKeys' {
+        $entry = Get-MoreMenuEntry
+        , [string[]]@($entry | Where-Object { $_.Show } | ForEach-Object { $_.Key })
     }
+    & $measure 'BannerVisible' { [bool]$banner.IsVisible }
+    & $measure 'BannerHeight' { & $round $banner.ActualHeight }
     & $measure 'BannerTextWidth' { & $round $bannerText.ActualWidth }
     & $measure 'BannerTitleTrimmed' { Test-StartupTextCut -Element $bannerTitle }
     & $measure 'BannerTextScrolls' {
         $scroll = Get-StartupLayoutAncestor -Element $bannerText -Stop $banner
         if ($null -eq $scroll) { $false } else { [bool]($scroll.ExtentHeight -gt ($scroll.ViewportHeight + 1.0)) }
     }
-    & $measure 'SubtitleTrimmed' { Test-StartupTextCut -Element $subtitle }
+    return $layout
+}
 
-    # A list that the two blocks below share. The first block fills it. It is not
-    # assigned again, because a block runs in a scope of its own.
-    $buttons = [System.Collections.Generic.List[object]]::new()
-    & $measure 'BannerButtons' {
-        $panel = [System.Windows.Media.VisualTreeHelper]::GetParent($anyButton)
-        if ($null -eq $panel) { throw 'the buttons have no panel' }
-        foreach ($child in $panel.Children) {
-            if ($child -is [System.Windows.Controls.Button] -and $child.Visibility -eq [System.Windows.Visibility]::Visible) { $buttons.Add($child) }
-        }
-        $buttons.Count
+function Open-StartupDetailView {
+    <#
+        .SYNOPSIS
+        Opens the details screen with the app's own "Show details" link, and nothing else. Build only (P9.2).
+
+        .DESCRIPTION
+        It raises the click of BtnNoteDetails only when that link is on the screen and its action is ShowDetails, so
+        the handler of the app can do one thing: show the details. In every other case it presses nothing. Returns
+        $true when the details screen is visible after it, else $false or a text that starts with 'failed:'.
+    #>
+    [CmdletBinding()]
+    [OutputType([object])]
+    param()
+    try {
+        $link = Get-SimRigViewElement -Name 'BtnNoteDetails'
+        if ($null -eq $link -or -not $link.IsVisible) { return 'failed: the Show details link is not on the screen' }
+        if ([string]$link.Tag -cne 'ShowDetails') { return ('failed: the action of the link is "{0}", not ShowDetails' -f $link.Tag) }
+        Invoke-ViewButtonClick -Name 'BtnNoteDetails'
+        $window.UpdateLayout()
+        $overlay = Get-SimRigViewElement -Name 'DetailsOverlay'
+        return [bool]($null -ne $overlay -and $overlay.IsVisible)
     }
-    & $measure 'BannerButtonsInView' {
-        $inView = 0
-        foreach ($button in $buttons) {
-            $box = $button.TransformToAncestor($root).TransformBounds([System.Windows.Rect]::new(0, 0, $button.ActualWidth, $button.ActualHeight))
-            if ($box.Height -gt 0 -and $box.Width -gt 0 -and $box.Left -ge -1.0 -and $box.Top -ge -1.0 -and
-                $box.Right -le ($root.ActualWidth + 1.0) -and $box.Bottom -le ($root.ActualHeight + 1.0)) { $inView++ }
-        }
-        $inView
+    catch { return ('failed: {0}' -f $_.Exception.Message) }
+}
+
+function Get-StartupDetailLayout {
+    <#
+        .SYNOPSIS
+        The check list of the details screen: its rows, those in view, and the height of its scroll area. Build only.
+
+        .DESCRIPTION
+        Read after Open-StartupDetailView. It changes nothing. A value that could not be measured is 'failed: reason'.
+    #>
+    [CmdletBinding()]
+    param()
+
+    $layout = [ordered]@{}
+    $measure = {
+        param([string] $Name, [scriptblock] $Read)
+        try { $layout[$Name] = & $Read }
+        catch { $layout[$Name] = ('failed: {0}' -f $_.Exception.Message) }
+    }
+    $list = Get-SimRigViewElement -Name 'CheckList'
+
+    & $measure 'BodyHeight' {
+        $scroll = Get-StartupLayoutAncestor -Element $list -Stop $null
+        if ($null -eq $scroll) { throw 'the check list has no scroll area' }
+        [Math]::Round([double]$scroll.ActualHeight, 1)
     }
     & $measure 'CheckRows' { [int]$list.Items.Count }
     & $measure 'CheckRowsInView' {
@@ -638,8 +838,6 @@ function Get-StartupLayout {
         }
         $inView
     }
-
-    Write-ConsoleLog ('startup layout: {0}' -f (($layout.Keys | ForEach-Object { '{0}={1}' -f $_, $layout[$_] }) -join ' '))
     return $layout
 }
 
@@ -707,17 +905,25 @@ function Show-StatusLine {
 
 function Initialize-Session {
     [CmdletBinding()]
-    param([switch] $Anyway, [ValidateSet('IRacing', 'Tools')] [string] $Mode = 'IRacing')
+    param([switch] $Anyway, [ValidateSet('IRacing', 'Tools')] [string] $Mode = 'IRacing', [AllowNull()] [string] $BaselineSessionDir)
     $script:S.LaunchMode = $Mode
     $script:S.SessionStart = Get-Date
     $script:S.Stamp = Get-SessionStamp -Time $script:S.SessionStart
     $script:S.SessionDir = Join-Path -Path $script:Paths.Sessions -ChildPath $script:S.Stamp
+    # Race anyway in the minute of the unfinished session: its folder is the baseline and must not be reused.
+    if ($BaselineSessionDir -and $script:S.SessionDir.TrimEnd('\') -ieq $BaselineSessionDir.TrimEnd('\')) {
+        $script:S.Stamp = $script:S.Stamp + '_2'
+        $script:S.SessionDir = Join-Path -Path $script:Paths.Sessions -ChildPath $script:S.Stamp
+    }
+    $script:S.BaselineSessionDir = $BaselineSessionDir
     [void](New-Item -ItemType Directory -Path $script:S.SessionDir -Force)
     $script:S.StartedAnyway = [bool]$Anyway
     $script:S.Watch.Clear(); $script:S.WatchKey.Clear()
     $script:S.QuietResult = $null; $script:S.RestoreResult = $null; $script:S.Verdict = $null
     $script:S.LatencyMonFile = $null; $script:S.PushedTo = $null; $script:S.BundleCheck = $null; $script:S.SimSeenAt = $null
     $script:S.SimGoneAt = $null; $script:S.SessionPhase = 'Racing'
+    $script:S.BetweenSince = $null; $script:S.TimeoutRestore = $false
+    Stop-QuietAgainWatch
     [void](Write-SessionJson -Name 'preflight.json' -InputObject ([ordered]@{ Check = $script:S.Check; Summary = $script:S.Summary; StartedAnyway = $script:S.StartedAnyway }))
     Show-HeaderMeta -Rig $env:COMPUTERNAME -Session ($script:S.SessionStart.ToString('yyyy-MM-dd HH:mm'))
     Write-ConsoleLog ("session {0} (started anyway: {1}, launch: {2})" -f $script:S.Stamp, $script:S.StartedAnyway, $script:S.LaunchMode)
@@ -725,16 +931,54 @@ function Initialize-Session {
 
 function Invoke-StartSession {
     [CmdletBinding()]
-    param([switch] $Anyway, [ValidateSet('IRacing', 'Tools')] [string] $Mode = 'IRacing')
+    param([switch] $Anyway, [ValidateSet('IRacing', 'Tools')] [string] $Mode = 'IRacing', [AllowNull()] [string] $BaselineSessionDir)
     if ($script:S.Busy) { return }
-    Initialize-Session -Anyway:$Anyway -Mode $Mode
+    # beta.2 P5.8: the click on Start opens the ask of the GPU steering fix first, when the steering is missing on the rig, and the start waits.
+    # Start anyway is the answer "I know", and a start on top of an unfinished session (Race anyway) is not a first click.
+    if (-not $Anyway -and -not $BaselineSessionDir) {
+        Invoke-GpuSteeringAutoFix
+        if ($script:S.PendingConfirm -eq 'FixGpu') { return }
+    }
+    Initialize-Session -Anyway:$Anyway -Mode $Mode -BaselineSessionDir $BaselineSessionDir
     Show-StepState -Step 1 -State Done -Text $(if ($Anyway) { 'started anyway' } else { 'READY' })
     Show-StepState -Step 2 -State Current -Text 'quieting'
     Show-Heading -Title 'Quiet' -Subtitle 'Snapshot, deadman task, then the quiet list in order. Approve the Windows prompt.'
-    Invoke-ElevatedStep -Operation Quiet -SessionDir $script:S.SessionDir -ModeOnCancel $script:S.PreMode -OnDone {
+    Invoke-ElevatedStep -Operation Quiet -SessionDir $script:S.SessionDir -ModeOnCancel $script:S.PreMode -BaselineSessionDir $BaselineSessionDir -OnDone {
         param($Result, $Failure)
         Complete-Quiet -Result $Result -Failure $Failure
     }
+}
+
+function Invoke-RaceAnyway {
+    <#
+        The Race anyway button (2026-11-08). An unfinished or partly restored session must never lock
+        the app. The click starts a new session on top of the old one:
+
+          - the old session stays on disk with its snapshot, and the deadman task stays (the child
+            re-registers the one task, and it covers the new session as well);
+          - the elevated Quiet gets -BaselineSessionDir. It allows the old marker only for that folder,
+            writes abandoned.json in it ("abandoned - restore partial", with the items that differ from
+            its snapshot), and builds the new snapshot from the old one: the old value for every item
+            the old snapshot covers, the value read now for the rest;
+          - the new marker names the old session (PriorSessionId).
+
+        The decision is made from the marker on disk, not from the window's memory: the window may have
+        been restarted since. With no marker there is nothing to build on, so it is an ordinary start.
+    #>
+    [CmdletBinding()]
+    param()
+    if ($script:S.Busy) { return }
+    $marker = Read-SimRigJson -Path $script:Paths.ActiveMarker
+    if ($null -eq $marker) {
+        Write-ConsoleLog ('Race anyway: {0} Starting an ordinary session.' -f (Get-SimRigString -Key 'RaceAnyway_NoMarkerText'))
+        Invoke-StartSession -Anyway
+        return
+    }
+    $oldDir = [string](Get-KnownGoodField -Entry $marker -Name 'SessionDir')
+    $oldId = [string](Get-KnownGoodField -Entry $marker -Name 'SessionId')
+    Write-ConsoleLog ('Race anyway: session {0} ({1}) is unfinished; it is kept with its snapshot and the deadman task, and is the baseline of the new session' -f $oldId, $oldDir)
+    Show-Banner -Kind Info -Title (Get-SimRigString -Key 'RaceAnyway_StartTitle') -Text ((Get-SimRigString -Key 'RaceAnyway_StartText') -f $oldId)
+    Invoke-StartSession -Anyway -BaselineSessionDir $oldDir
 }
 
 function Complete-Quiet {
@@ -743,13 +987,18 @@ function Complete-Quiet {
     $script:S.QuietResult = $Result
     if ($Failure) {
         Show-StepState -Step 2 -State Failed -Text 'did not run'
-        Show-Banner -Kind Bad -Title 'Quiet did not run' -Text $Failure
-        if ($null -ne $Result) { Show-CheckRow -Title 'Quiet' -Row (ConvertTo-QuietViewRow -Result $Result) }
+        Show-Banner -Kind Bad -Title (Get-SimRigString -Key 'Banner_QuietNotRun') -Text $Failure
+        if ($null -ne $Result) { Show-CheckRow -Title 'Quiet' -Row (ConvertTo-QuietViewRow -Result $Result -QuietItem @($script:Items) -Text (Get-SimRigQuietRowText)) }
         Show-ButtonSet -Mode RestoredRed
         return
     }
-    $rows = ConvertTo-QuietViewRow -Result $Result
-    Show-CheckRow -Title 'Quiet read-back' -Row $rows
+    if ($script:S['BaselineSessionDir']) {
+        $baselineId = Split-Path -Path $script:S['BaselineSessionDir'] -Leaf
+        Write-ConsoleLog ('Quiet finished on top of unfinished session {0}; its snapshot is the baseline of {1}' -f $baselineId, $script:S.Stamp)
+        Add-TimelineEntry -Time ((Get-Date).ToString('HH:mm:ss')) -Message ((Get-SimRigString -Key 'RaceAnyway_TimelineEntry') -f $baselineId) -Severity Note
+    }
+    $rows = ConvertTo-QuietViewRow -Result $Result -QuietItem @($script:Items) -Text (Get-SimRigQuietRowText)
+    Show-CheckRow -Title (Get-SimRigString -Key 'Detail_ReadBackTitle') -Row $rows
     # The per-item failures, not the group summaries. This used to test the row NAME
     # for a trailing 's', which is a guess about English that stopped being true the
     # moment the groups were named properly ("Registry values", "Defender"). The
@@ -762,8 +1011,12 @@ function Complete-Quiet {
     else {
         Show-StepState -Step 2 -State Done -Text 'snapshot saved'
     }
-    Invoke-ToolLaunch
-    Start-RaceWatch
+    # beta.2 item 5: the tick box "Record hard faults this session". The trace starts BEFORE the sim launches (review P6 fix 9): its
+    # Windows prompt must never be behind a full-screen sim, and the race starts only when that step is over, whatever its end.
+    Start-TraceForRace -Then {
+        Invoke-ToolLaunch
+        Start-RaceWatch
+    }
 }
 
 function Invoke-ToolLaunch {
@@ -797,22 +1050,87 @@ function Start-RaceWatch {
     $script:S.Since = if ($finished) { $finished.AddSeconds(1) } else { Get-Date }
     $script:S.DisplayNameMap = Get-SimRigServiceDisplayNameMap
     Show-StepState -Step 3 -State Current -Text 'watching'
-    Show-Heading -Title 'Race watch' -Subtitle 'Watching for anything Windows turns back on. No action during the race.'
-    Show-Banner -Kind Info -Title ('Watching {0} items' -f @($script:Items | Where-Object { $_.Kind -ne 'Process' }).Count) `
-        -Text $(if ($script:S.LaunchMode -eq 'Tools') { 'Start the CapFrameX capture yourself. You can minimize this window. End session when you are done. It also ends by itself about two minutes after you close iRacing completely. Going back to the selection menu between runs does not end it.' } else { 'You can minimize this window. End session when you are done. It also ends by itself about two minutes after you close iRacing completely. Going back to the selection menu between runs does not end it.' })
-    Show-CheckRow -Title 'Quiet read-back' -Row (ConvertTo-QuietViewRow -Result $script:S.QuietResult)
+    # Design C: the screen says "Racing". The one thing that needs the racer's hands stays as a banner.
+    if ($script:S.LaunchMode -eq 'Tools') {
+        Show-Banner -Kind Info -Title ((Get-SimRigString -Key 'Main_Tools_WatchTitle') -f @($script:Items | Where-Object { $_.Kind -ne 'Process' }).Count) `
+            -Text (Get-SimRigString -Key 'Main_Tools_WatchText')
+    }
+    $script:S.RaceStartedAt = Get-Date
+    Add-MainScreenFact -Key 'ElapsedSeconds' -Value 0
+    Add-MainScreenFact -Key 'TurnedBack' -Value 0
+    Add-MainScreenFact -Key 'IRacing' -Value 'running'
+    Start-MainClock
+    Show-CheckRow -Title (Get-SimRigString -Key 'Detail_ReadBackTitle') -Row (ConvertTo-QuietViewRow -Result $script:S.QuietResult -QuietItem @($script:Items) -Text (Get-SimRigQuietRowText))
     Add-TimelineEntry -Time ((Get-Date).ToString('HH:mm:ss')) -Message 'Watch started - snapshot saved' -Severity OK
     Show-ButtonSet -Mode Watching
+    Write-WatchHeartbeat
     $script:S.WatchTimer = [System.Windows.Threading.DispatcherTimer]::new()
     $script:S.WatchTimer.Interval = [TimeSpan]::FromSeconds(15)
     $script:S.WatchTimer.Add_Tick({ Invoke-UiSafe -What 'race watch' -Action { Invoke-WatchTick } })
     $script:S.WatchTimer.Start()
 }
 
+function Write-WatchHeartbeat {
+    <#
+        Touches the heartbeat file: the deadman task, which now wakes every 30 minutes, treats a file that is
+        not older than 5 minutes as "a console is watching a race" and does not restore under it. Written
+        at the start of the watch and at every tick (15 s), before anything that can throw. A failure to write
+        is logged once per call and never stops the watch: the deadman then falls back to the process check.
+    #>
+    [CmdletBinding()]
+    param()
+    try { [System.IO.File]::WriteAllText($script:Paths.WatchHeartbeat, ('{0} {1}' -f $PID, (Format-SimRigTime -Time (Get-Date)))) }
+    catch { Write-ConsoleLog ('[WARN] heartbeat not written: {0}' -f $_.Exception.Message) }
+}
+
+function Get-WatchEventRecord {
+    <#
+        beta.2 P5.7. The event-log record for one tick of the race watch, read off the window thread. A tick takes the read that
+        is done and starts the next from the time of the last event (an event that two reads both return is dropped by the key
+        of the watch, so the windows may overlap). Nothing is ready on the first tick: an empty record, and the read of this
+        tick is the one that the next tick takes. The last tick (-Final) uses no background read: it stops one that is going and reads
+        once here from the time of the last event taken (review P5 fix 2), because the finished read began at the tick before and would
+        miss the events since. A read that cannot start, or that failed, is read here as before, and the log says so.
+    #>
+    [CmdletBinding()]
+    param([switch] $Final)
+    $empty = @{ Service = @(); Task = @() }
+    $record = $null
+    if ($Final) {
+        # The last tick drops a background read that is still going (its events are read again here, from the same start time, so
+        # none is lost) and reads once on this thread from $script:S.Since. A finished background read began at the last tick, so it
+        # would miss what came after; it is not used. BeginStop returns at once: Dispose on a running read stops it on this thread.
+        $pending = $script:S['WatchReadCall']
+        if ($null -ne $pending) { try { [void]$pending.PowerShell.BeginStop($null, $null) } catch { Write-Verbose ('watch read not stopped: {0}' -f $_.Exception.Message) }; $script:S['WatchReadCall'] = $null }
+        return (Get-SimRigEventRecord -Since $script:S.Since)
+    }
+    $call = $script:S['WatchReadCall']
+    if ($null -ne $call -and (Test-SimRigBackgroundCall -Call $call)) {
+        $script:S['WatchReadCall'] = $null
+        try { $record = Receive-SimRigBackgroundCall -Call $call }
+        catch { Write-ConsoleLog ('[WARN] the event log read failed in the background: {0}' -f $_.Exception.Message) }
+    }
+    if ($null -eq $script:S['WatchReadCall']) {
+        try {
+            $script:S['WatchReadCall'] = Start-SimRigBackgroundCall -ScriptFile @((Join-Path -Path $script:ConsoleDir -ChildPath 'SimRig.Engine.ps1'), (Join-Path -Path $script:ConsoleDir -ChildPath 'SimRig.Probe.ps1')) `
+                -Command 'Get-SimRigEventRecord' -Parameter @{ Since = $script:S.Since }
+        }
+        catch {
+            Write-ConsoleLog ('[WARN] the event log read could not start in the background ({0}); reading it in the window' -f $_.Exception.Message)
+            $record = Get-SimRigEventRecord -Since $script:S.Since
+        }
+    }
+    if ($null -eq $record) { return $empty }
+    return $record
+}
+
 function Invoke-WatchTick {
     [CmdletBinding()]
     param([switch] $Final)
-    $rec = Get-SimRigEventRecord -Since $script:S.Since
+    if (-not $Final) { Write-WatchHeartbeat }
+    # beta.2 P5.7: the event logs are read in a second runspace. This tick takes the answer of the read that the last tick started
+    # and starts the next one, so the window thread never waits for the logs (a read took up to 15 s).
+    $rec = Get-WatchEventRecord -Final:$Final
     $svc = @($rec.Service); $tsk = @($rec.Task)
     $svcEv = if ($svc.Count) { ConvertFrom-ServiceControlEvent -Event $svc -DisplayNameMap $script:S.DisplayNameMap } else { @() }
     $tskEv = if ($tsk.Count) { ConvertFrom-TaskSchedulerEvent -Event $tsk } else { @() }
@@ -849,16 +1167,21 @@ function Invoke-WatchTick {
         -SimSeen ($null -ne $script:S.SimSeenAt) -QuietSecondsSoFar $goneFor
     $sum = Get-WatchSummary -WatchEvent $script:S.Watch.ToArray()
     $elapsed = (Get-Date) - $script:S.SessionStart
-    Show-SideKey -Title 'Session' -Row @(
-        [pscustomobject]@{ Key = 'Elapsed'; Value = ('{0:hh\:mm\:ss}' -f $elapsed) }
-        [pscustomobject]@{ Key = 'Reverts'; Value = ('{0}, logged' -f $sum.Reverts) }
-        [pscustomobject]@{ Key = 'Tasks fired'; Value = [string]$sum.TasksFired }
-        [pscustomobject]@{ Key = 'Notes'; Value = [string]$sum.Notes }
-        [pscustomobject]@{ Key = 'iRacing sim'; Value = $(if ($running) { 'running' } elseif ($script:S.SimSeenAt) { 'closed' } else { 'not started yet' }) }
-        [pscustomobject]@{ Key = 'Session'; Value = (Get-SimRigString -Key $phase.StringKey) }
-        [pscustomobject]@{ Key = 'CapFrameX'; Value = 'start the capture yourself' }
+    Show-SideKey -Title (Get-SimRigString -Key 'Side_Session_Title') -Row @(
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_Elapsed'); Value = ('{0:hh\:mm\:ss}' -f $elapsed) }
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_TurnedBack'); Value = ((Get-SimRigString -Key 'Side_TurnedBackValue') -f $sum.Reverts) }
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_TasksFired'); Value = [string]$sum.TasksFired }
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_Notes'); Value = [string]$sum.Notes }
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_IRacingSim'); Value = (Get-SimRigString -Key $(if ($running) { 'Side_SimRunning' } elseif ($script:S.SimSeenAt) { 'Side_SimClosed' } else { 'Side_SimNotStarted' })) }
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_Session_Title'); Value = (Get-SimRigString -Key $phase.StringKey) }
+        [pscustomobject]@{ Key = (Get-SimRigString -Key 'Side_CapFrameX'); Value = (Get-SimRigString -Key 'Side_CapFrameXValue') }
     )
-    Show-StepState -Step 3 -State Current -Text ('{0:mm\:ss} - {1} reverts' -f $elapsed, $sum.Reverts)
+    Show-StepState -Step 3 -State Current -Text ((Get-SimRigString -Key 'Side_StepWatching') -f ('{0:mm\:ss}' -f $elapsed), $sum.Reverts)
+    # Review P5 fix 3 and P6 fix 11: the status bar and the panel footer count what Windows did during the race.
+    $protectedId = @($script:Items | Where-Object { $null -ne $_.PSObject.Properties['Protected'] -and $_.Protected } | ForEach-Object { $_.Id })
+    Add-MainScreenFact -Key 'TurnedBack' -Value ([int]$sum.Reverts)
+    Add-MainScreenFact -Key 'ProtectedRan' -Value (@($script:S.Watch.ToArray() | Where-Object { $_.Kind -eq 'TaskRan' -and $_.ItemId -and ($protectedId -contains $_.ItemId) }).Count)
+    Invoke-MainScreenRefresh
     # U4.13. This used to read: sim gone, so end the session. Back to the
     # selection menu exits the sim and keeps the UI, so one practice run ended
     # the evening - Windows came out of quiet and the bundle was never pushed
@@ -874,10 +1197,59 @@ function Invoke-WatchTick {
             Add-TimelineEntry -Time ((Get-Date).ToString('HH:mm:ss')) -Message 'sim running again - next session started' -Severity OK
         }
     }
+    # 2026-11-08. BetweenSessions used to last as long as the UI stayed open, and twice that was all night. After
+    # 45 minutes of an unbroken stay the session is over: restore through the normal path, and remember that the
+    # timeout did it, so that a sim that starts again is offered Quiet again (Complete-Restore).
+    if ($phase.Verdict -eq 'BetweenSessions') {
+        if ($null -eq $script:S['BetweenSince']) { $script:S['BetweenSince'] = Get-Date }
+        $timeout = Get-SimRigBetweenSessionsTimeout -Since $script:S['BetweenSince'] -Now (Get-Date) -LimitMinutes $script:BetweenLimitMinutes
+        if ($timeout.TimedOut -and -not $Final) {
+            Write-ConsoleLog ((Get-SimRigString -Key 'Timeout_Log') -f $script:BetweenLimitMinutes)
+            Add-TimelineEntry -Time ((Get-Date).ToString('HH:mm:ss')) -Message ((Get-SimRigString -Key 'Timeout_Timeline') -f $script:BetweenLimitMinutes) -Severity Note
+            $script:S['TimeoutRestore'] = $true
+            Stop-RaceWatch
+            return
+        }
+    }
+    else { $script:S['BetweenSince'] = $null }
     if (-not $Final -and $phase.Verdict -eq 'Ended') {
         Write-ConsoleLog 'iRacing and its UI are both closed - ending the watch'
         Stop-RaceWatch
     }
+}
+
+function Start-MainClock {
+    <# The race time on the ring: one tick a second while the race watch runs (design C). #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('race clock', 'start timer')) { return }
+    Stop-MainClock
+    $script:MainClockTimer = [System.Windows.Threading.DispatcherTimer]::new()
+    $script:MainClockTimer.Interval = [TimeSpan]::FromSeconds(1)
+    $script:MainClockTimer.Add_Tick({ Invoke-UiSafe -What 'race clock' -Action { Update-MainClock } })
+    $script:MainClockTimer.Start()
+}
+
+function Stop-MainClock {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('race clock', 'stop timer')) { return }
+    if ($null -ne $script:MainClockTimer) { $script:MainClockTimer.Stop() }
+    $script:MainClockTimer = $null
+}
+
+function Update-MainClock {
+    <# One tick of the race clock: the facts and the ring centre. A tick with no race start does nothing. #>
+    [CmdletBinding()]
+    param()
+    # The ring shows the race time while the screen is Racing, and says nothing else while a step (the trace prompt) is busy.
+    if ([string]$script:MainLastMode -ne 'Watching') { return }
+    $started = $script:S['RaceStartedAt']
+    if ($null -eq $started) { return }
+    $seconds = [int][Math]::Max(0, ((Get-Date) - [datetime]$started).TotalSeconds)
+    Add-MainScreenFact -Key 'ElapsedSeconds' -Value $seconds
+    Show-MainClock -Seconds $seconds
+    if ($script:S.TraceRunning -and ($seconds % 10) -eq 0) { Update-TraceFact; Invoke-MainScreenRefresh }
 }
 
 function Stop-RaceWatch {
@@ -885,7 +1257,10 @@ function Stop-RaceWatch {
     param()
     if (-not $PSCmdlet.ShouldProcess('race watch', 'stop')) { return }
     if ($null -ne $script:S.WatchTimer) { $script:S.WatchTimer.Stop() }
+    Stop-MainClock
     Invoke-WatchTick -Final
+    # The watch is over, so the deadman may act again from here: the heartbeat goes.
+    Remove-Item -LiteralPath $script:Paths.WatchHeartbeat -Force -ErrorAction SilentlyContinue
     $sum = Get-WatchSummary -WatchEvent $script:S.Watch.ToArray()
     Show-StepState -Step 3 -State Done -Text ('{0} reverts logged' -f $sum.Reverts)
     Write-ConsoleLog ("watch ended: {0} events, {1} reverts" -f $script:S.Watch.Count, $sum.Reverts)
@@ -930,11 +1305,228 @@ function Complete-Restore {
     $script:S.RestoreResult = $Result
     if ($null -eq $Result.Verdict) {
         # Undo with nothing to undo.
-        Show-Banner -Kind Info -Title 'Nothing to restore' -Text (@($Result.Errors) -join ' ')
+        Show-Banner -Kind Info -Title (Get-SimRigString -Key 'Banner_NothingToPutBack') -Text (@($Result.Errors) -join ' ')
+        # A trace of this session that still runs is stopped here too (review P6 fix 10); the stop never stops the check.
+        try { Stop-TraceAfterRestore -EndMode 'Restored' } catch { Write-ConsoleLog ('[WARN] trace not stopped: {0}' -f $_.Exception.Message) }
         Invoke-PreflightRun
         return
     }
     $script:S.Verdict = $Result.Verdict
+    # Design C: "72 of 72 settings put back and checked", and whether the logs reached the share (the copy comes after).
+    $counts = Get-SimRigRestoreCount -Verdict $Result.Verdict
+    Add-MainScreenFact -Key 'PutBack' -Value $counts.PutBack
+    Add-MainScreenFact -Key 'PutBackTotal' -Value $counts.Total
+    Add-MainScreenFact -Key 'NotPutBack' -Value $counts.NotPutBack
+    Add-MainScreenFact -Key 'LogsOnShare' -Value $false
+    Add-MainScreenFact -Key 'IRacing' -Value 'closed'
+    # A verdict exists from here on, and the end state is decided by it alone (Rick, 2026-11-08):
+    # the screen and the report are written after the machine is already back, so a failure in
+    # either must never turn a restore that worked into "elevated step failed". Each step is guarded in
+    # Invoke-RestoreFollowUp, which also takes the end mode from the verdict alone.
+    $follow = Invoke-RestoreFollowUp -Verdict $Result.Verdict -OnWarn {
+        param($Stage, $ErrorRecord, $Mode)
+        Write-RestoreWarn -Stage $Stage -ErrorRecord $ErrorRecord -Mode $Mode -Verdict $(if ($Stage -eq 'restore screen') { $Result.Verdict } else { $null })
+    } -Step @(
+        [pscustomobject]@{ Stage = 'restore screen'; Action = { Show-RestoreOutcome -Result $Result } }
+        [pscustomobject]@{ Stage = 'session report'; Action = { if ($script:S.SessionDir) { [void](Invoke-ReportWrite) } } }
+        # beta.2 item 10: the session folder goes to the share by itself, whatever the verdict was (a red restore is the
+        # session that most needs its logs read). A failed copy is a warning line, and never changes the verdict.
+        [pscustomobject]@{ Stage = 'share copy'; Action = { Start-ShareCopy } }
+    )
+    $endMode = $follow.Mode
+    # beta.2 item 5: the trace stops after the put back, never before it (a Windows prompt that is not answered must not hold the put back).
+    # A stop that throws must not skip the quiet-again watch below (review P6 fix 10).
+    try { Stop-TraceAfterRestore -EndMode $endMode }
+    catch { Write-ConsoleLog ('[WARN] trace not stopped after the put back: {0}' -f $_.Exception.Message) }
+    # A green restore that the 45 minute menu timeout started: watch for the sim to start again.
+    try { if ($script:S['TimeoutRestore'] -and $endMode -eq 'Restored') { Start-QuietAgainWatch } }
+    catch { Write-ConsoleLog ('[WARN] quiet-again watch not started: {0}' -f $_.Exception.Message) }
+}
+
+function Test-TraceTicked {
+    <# The tick box "Record hard faults this session", read when the race starts. #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    return ($script:View.ContainsKey('ChkTrace') -and $script:View['ChkTrace'].IsChecked -eq $true)
+}
+
+function Start-TraceForRace {
+    <#
+        beta.2 item 5, step one. When the tick box is on and a session is running, starts the hard-fault trace (the same elevated step as
+        the My PC card). The screen says "Starting the trace..." for the length of the prompt, then goes back to Racing. A refused or
+        failed start is a banner and the race goes on: a trace is a record, and never holds the race.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [scriptblock] $Then)
+    # No trace to start: the race goes on at once. With one, -Then runs when the trace step is over, whether it started, failed or was refused.
+    if (-not (Test-TraceTicked) -or $script:S.TraceRunning -or -not $script:S.SessionDir) { & $Then; return }
+    Write-ConsoleLog 'trace: the tick box is on - starting the hard-fault trace before the sim starts'
+    Add-MainScreenFact -Key 'BusyTitle' -Value (Get-SimRigString -Key 'Main_Trace_Starting')
+    Add-MainScreenFact -Key 'BusyLine' -Value (Get-SimRigString -Key 'Main_Trace_Line')
+    $script:TraceThen = $Then
+    # Review P6 round 2, fix 3. The race goes on whatever the end handler does: -Then runs in a finally block. When the Windows prompt
+    # is refused, the banner of the elevated step ("Nothing changed ...") is replaced by this path's own sentence, from Strings.
+    Invoke-ElevatedStep -Operation TraceStart -SessionDir $script:S.SessionDir -ModeOnCancel Busy -OnCancel {
+        Add-MainScreenFact -Key 'BusyTitle' -Value $null
+        try { Show-Banner -Kind Warn -Title (Get-SimRigString -Key 'Banner_TraceNotStarted') -Text (Get-SimRigString -Key 'Banner_TraceRefusedText') }
+        finally { & $script:TraceThen }
+    } -OnDone {
+        param($result, $failure)
+        try {
+            Add-MainScreenFact -Key 'BusyTitle' -Value $null
+            if ($failure) { Show-Banner -Kind Warn -Title (Get-SimRigString -Key 'Banner_TraceNotStarted') -Text $failure; Write-ConsoleLog ('[WARN] trace not started: {0}' -f $failure) }
+            else { Complete-HardFaultTrace -Result $result }
+        }
+        finally { & $script:TraceThen }
+    }
+}
+
+function Stop-TraceAfterRestore {
+    <#
+        beta.2 item 5, step two. After the put back, when a trace is running: stops it, converts it, reads it, and deletes the .etl when the
+        report is made (safeguard d). The result and the files are copied to the share again, because the first copy was made before the
+        trace report existed. The screen says "Reading the trace..." for the length of the prompt and goes back to the end mode.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] [string] $EndMode)
+    if (-not $script:S.TraceRunning -or -not $script:S.SessionDir) { return }
+    $mode = if ($EndMode) { $EndMode } else { 'Restored' }
+    $script:S['TraceEndMode'] = $mode
+    Write-ConsoleLog 'trace: stopping the hard-fault trace after the put back'
+    Add-MainScreenFact -Key 'BusyTitle' -Value (Get-SimRigString -Key 'Main_Trace_Stopping')
+    Add-MainScreenFact -Key 'BusyLine' -Value (Get-SimRigString -Key 'Main_Trace_Line')
+    Invoke-ElevatedStep -Operation TraceStop -SessionDir $script:S.SessionDir -ModeOnCancel $mode -OnDone {
+        param($result, $failure)
+        Add-MainScreenFact -Key 'BusyTitle' -Value $null
+        if ($failure) { Show-Banner -Kind Warn -Title (Get-SimRigString -Key 'Banner_TraceNotRead') -Text $failure; Write-ConsoleLog ('[WARN] trace not read: {0}' -f $failure) }
+        else { Complete-HardFaultTrace -Result $result }
+        Show-ButtonSet -Mode ([string]$script:S['TraceEndMode'])
+        Start-ShareCopy
+    }
+}
+
+function Update-TraceFact {
+    <# The status bar item "Trace: 212 of 500 MB", from the size of the .etl of the session. No trace is "Trace: off". #>
+    [CmdletBinding()]
+    param()
+    $text = ''
+    if ($script:S.TraceRunning -and $script:S.SessionDir -and (Test-Path -LiteralPath $script:S.SessionDir -PathType Container)) {
+        $file = @(Get-ChildItem -LiteralPath $script:S.SessionDir -Filter 'hardfaults.*.etl' -File -ErrorAction SilentlyContinue | Sort-Object -Property LastWriteTime -Descending | Select-Object -First 1)
+        if ($file.Count -gt 0) { $text = (Get-SimRigString -Key 'Main_Bar_TraceOn') -f [int][Math]::Round($file[0].Length / 1MB), (Get-SimRigHardFaultMaxFileMb) }
+    }
+    Add-MainScreenFact -Key 'TraceText' -Value $text
+}
+
+function Start-ShareCopy {
+    <#
+        beta.2 item 10. Copies the session folder, and the console log, to the share when the restore has a verdict.
+        The copy runs in a second runspace: a share that is not reachable can make Test-Path wait for many seconds.
+        A 2 s timer picks up the answer and writes one log line. It changes no banner, no button and no verdict.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('session folder', 'copy to the share')) { return }
+    $plan = Get-SimRigShareCopyPlan -NasRoot $script:NasRoot -SessionDir $script:S.SessionDir -SessionStamp $script:S.Stamp
+    if (-not $plan.Copy) { Write-ConsoleLog ((Get-SimRigString -Key 'ShareCopy_LogSkip') -f (Get-SimRigString -Key ('ShareCopy_Reason' + $plan.ReasonKey))); return }
+    # A second session end while a copy still runs: say so, once, in the log (review P3 fix 8).
+    if ($null -ne $script:ShareCopyCall) { Write-ConsoleLog (Get-SimRigString -Key 'ShareCopy_LogBusy'); return }
+    Write-ConsoleLog ((Get-SimRigString -Key 'ShareCopy_LogStart') -f $plan.Destination)
+    $script:ShareCopyCall = Start-SimRigBackgroundCall -ScriptFile @((Join-Path $PSScriptRoot 'SimRig.Share.ps1')) -Command 'Copy-SimRigSessionToShare' -Parameter @{
+        NasRoot = $script:NasRoot; SessionDir = [string]$script:S.SessionDir; Destination = $plan.Destination
+        ExtraFile = @{ 'console.log' = $script:LogPath }
+        Text = @{
+            NoSession = (Get-SimRigString -Key 'ShareCopy_MsgNoSession'); Unreachable = (Get-SimRigString -Key 'ShareCopy_MsgUnreachable')
+            Copied = (Get-SimRigString -Key 'ShareCopy_MsgCopied'); Partial = (Get-SimRigString -Key 'ShareCopy_MsgPartial')
+        }
+    }
+    # The start time is kept here, not read from the handle: the 120 s cap must not depend on a property of the handle (review P3 fix 3).
+    $script:ShareCopyStarted = Get-Date
+    $script:ShareCopyTimer = [System.Windows.Threading.DispatcherTimer]::new()
+    $script:ShareCopyTimer.Interval = [TimeSpan]::FromSeconds(2)
+    $script:ShareCopyTimer.Add_Tick({ Invoke-UiSafe -What 'share copy' -Action { Receive-ShareCopy } })
+    $script:ShareCopyTimer.Start()
+}
+
+function Receive-ShareCopy {
+    <# Timer tick of Start-ShareCopy: when the copy is done, log it. After 120 s without an answer, say so and stop asking. #>
+    [CmdletBinding()]
+    param()
+    $call = $script:ShareCopyCall
+    if ($null -eq $call) { $script:ShareCopyTimer.Stop(); return }
+    if (-not (Test-SimRigBackgroundCall -Call $call)) {
+        if (((Get-Date) - $script:ShareCopyStarted).TotalSeconds -gt 120) {
+            $script:ShareCopyTimer.Stop()
+            $script:ShareCopyCall = $null
+            Write-ConsoleLog ((Get-SimRigString -Key 'ShareCopy_LogTooLong') -f 120)
+        }
+        return
+    }
+    $script:ShareCopyTimer.Stop()
+    $script:ShareCopyCall = $null
+    try { $r = Receive-SimRigBackgroundCall -Call $call }
+    catch { Write-ConsoleLog ((Get-SimRigString -Key 'ShareCopy_LogWarn') -f 'Failed', $_.Exception.Message); return }
+    if ($null -eq $r) { Write-ConsoleLog ((Get-SimRigString -Key 'ShareCopy_LogWarn') -f 'Failed', 'no answer from the copy'); return }
+    if ($r.Status -eq 'Copied') {
+        $script:S['AutoCopiedTo'] = [string]$r.Destination
+        Add-MainScreenFact -Key 'LogsOnShare' -Value $true
+        Invoke-MainScreenRefresh
+        Write-ConsoleLog ((Get-SimRigString -Key 'ShareCopy_LogDone') -f $r.Message, $r.Destination)
+        return
+    }
+    Write-ConsoleLog ((Get-SimRigString -Key 'ShareCopy_LogWarn') -f $r.Status, $r.Message)
+    Add-TimelineEntry -Time ((Get-Date).ToString('HH:mm:ss')) -Message ((Get-SimRigString -Key 'ShareCopy_Timeline') -f $r.Status) -Severity Note
+}
+
+function Start-QuietAgainWatch {
+    <# A light poll (15 s, one Get-Process) after a timeout restore: if iRacing starts again, offer Quiet again. #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('quiet-again poll', 'start timer')) { return }
+    Stop-QuietAgainWatch
+    $timer = [System.Windows.Threading.DispatcherTimer]::new()
+    $timer.Interval = [TimeSpan]::FromSeconds(15)
+    $timer.Add_Tick({ Invoke-UiSafe -What 'quiet again poll' -Action { Invoke-QuietAgainPoll } })
+    $script:S['QuietAgainTimer'] = $timer
+    $timer.Start()
+    Write-ConsoleLog 'restored by the menu timeout; watching for the sim to start again (Quiet again)'
+}
+
+function Stop-QuietAgainWatch {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('quiet-again poll', 'stop timer')) { return }
+    if ($null -ne $script:S['QuietAgainTimer']) { $script:S['QuietAgainTimer'].Stop() }
+    $script:S['QuietAgainTimer'] = $null
+}
+
+function Invoke-QuietAgainPoll {
+    [CmdletBinding()]
+    param()
+    if ($script:S.Busy) { return }
+    $sim = [bool](Get-Process -Name $script:SimProcessName -ErrorAction SilentlyContinue)
+    if (-not (Get-SimRigQuietAgainOffer -TimeoutRestored ([bool]$script:S['TimeoutRestore']) -SimRunning $sim).Offer) { return }
+    Stop-QuietAgainWatch
+    Write-ConsoleLog 'the sim started again after the menu timeout restore - offering Quiet again'
+    Show-Banner -Kind Warn -Title (Get-SimRigString -Key 'QuietAgain_Title') -Text ((Get-SimRigString -Key 'QuietAgain_Text') -f $script:BetweenLimitMinutes)
+    Show-ButtonSet -Mode QuietAgain
+}
+
+function Invoke-QuietAgain {
+    <# The Quiet again button: a new session, straight to Quiet. The preflight is not repeated: the sim already runs. #>
+    [CmdletBinding()]
+    param()
+    if ($script:S.Busy) { return }
+    Stop-QuietAgainWatch
+    $script:S['TimeoutRestore'] = $false
+    Write-ConsoleLog 'Quiet again: a new session after the menu timeout restore'
+    Invoke-StartSession -Anyway
+}
+
+function Show-RestoreOutcome {
+    <# The screen for a restore that returned a verdict: rows, banner, heading and the button set. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [object] $Result)
     Show-CheckRow -Title 'Restore' -Row (ConvertTo-RestoreViewRow -Result $Result)
     # RF-3, R1: the banner and the side card have one short text, with no more than
     # three item names. The rows above name each item. Verdict.Line, with each name,
@@ -953,11 +1545,31 @@ function Complete-Restore {
     }
     else {
         Show-StepState -Step 4 -State Failed -Text 'NOT healthy'
-        Show-Heading -Title 'Restore needs you' -Subtitle 'Some items did not go back. Fix tries them again; the deadman task retries at next sign-in.'
+        Show-Heading -Title 'Restore needs you' -Subtitle 'Some items did not go back. Fix tries them again; the deadman task retries at next sign-in. Race anyway starts a new session on top of this one.'
         Show-Banner -Kind Bad -Title 'Windows is NOT healthy' -Text $verdictText
         Show-ButtonSet -Mode RestoredRed
     }
-    if ($script:S.SessionDir) { Invoke-ReportWrite }
+}
+
+function Write-RestoreWarn {
+    <#
+        What the console does when something after the elevated step throws: log it, show a Warn
+        entry on the timeline, and put up the button set that the verdict decided. It never
+        rethrows, and it never says that the elevated step failed: the step did not.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Stage, [Parameter(Mandatory)] $ErrorRecord, [Parameter(Mandatory)] [string] $Mode,
+        # Given when the screen itself failed halfway: the banner still says "Putting Windows back", so
+        # the raw verdict line replaces it.
+        [AllowNull()] $Verdict)
+    $line = if ($ErrorRecord.InvocationInfo) { $ErrorRecord.InvocationInfo.ScriptLineNumber } else { 0 }
+    Write-ConsoleLog ('[WARN] {0} failed after the restore returned a verdict: {1} (line {2}). The restore itself is not affected.' -f $Stage, $ErrorRecord.Exception.Message, $line)
+    try { Add-TimelineEntry -Time ((Get-Date).ToString('HH:mm:ss')) -Message ('Warning: the {0} could not be written ({1}). The restore itself finished.' -f $Stage, $ErrorRecord.Exception.Message) -Severity Warn } catch { Write-ConsoleLog ('[WARN] timeline: {0}' -f $_.Exception.Message) }
+    if ($null -ne $Verdict) {
+        try { Show-Banner -Kind $(if ($Mode -eq 'Restored') { 'Ok' } else { 'Bad' }) -Title $(if ($Mode -eq 'Restored') { 'Restore finished' } else { 'Windows is NOT healthy' }) -Text ([string](Get-KnownGoodField -Entry $Verdict -Name 'Line')) }
+        catch { Write-ConsoleLog ('[WARN] banner: {0}' -f $_.Exception.Message) }
+    }
+    try { Show-ButtonSet -Mode $Mode } catch { Write-ConsoleLog ('[WARN] buttons: {0}' -f $_.Exception.Message) }
 }
 
 # --------------------------------------------------------------------------
@@ -967,24 +1579,30 @@ function Complete-Restore {
 function Invoke-ReportWrite {
     [CmdletBinding()]
     param()
-    $capture = $null
-    if ($script:S.SessionStart) {
+    # SessionStart can be $null: a session that was found unfinished at start has only what its
+    # marker carried (2026-11-08). Nothing here may assume it.
+    $timing = Get-SimRigReportTiming -SessionStart $script:S.SessionStart -Now (Get-Date)
+    $capture = [pscustomobject]@{ Name = $null; Found = $false; Path = $null }
+    if ($timing.StartKnown) {
         # CapFrameX saves its captures in C:\SimRacer\Logs (the launcher's Collect & Push reads the same place).
         $file = Get-SimRigNewestFile -Directory ($script:Paths.Root + '\Logs') -Filter 'CapFrameX-*.json' -Since $script:S.SessionStart
         $capture = [pscustomobject]@{ Name = $(if ($file) { $file.Name } else { $null }); Found = [bool]$file; Path = $(if ($file) { $file.FullName } else { $null }) }
+    }
+    else {
+        Write-ConsoleLog '[WARN] report: the session start is not known, so the stamp is the time of the report and no CapFrameX capture is searched for'
     }
     $snapshot = $null
     if ($script:S.QuietResult -and $script:S.QuietResult.SnapshotPath) { $snapshot = Read-SimRigJson -Path $script:S.QuietResult.SnapshotPath }
     $versions = Get-VersionsHeader -Text $(if ($script:S.Fact) { $script:S.Fact.VersionsText } else { $null })
     $report = Build-SessionReport -Session @{
-        Id = $script:S.Stamp; Stamp = (Format-SimRigTime -Time $script:S.SessionStart); Rig = $env:COMPUTERNAME
+        Id = $script:S.Stamp; Stamp = (Format-SimRigTime -Time $timing.StampTime); Rig = $env:COMPUTERNAME
         StartedAnyway = $script:S.StartedAnyway; Versions = $versions; FileHash = $(if ($script:S.Fact) { $script:S.Fact.FileHash } else { $null })
     } -Preflight $script:S.Check -Snapshot $snapshot -QuietResult $script:S.QuietResult -WatchEvent $script:S.Watch.ToArray() `
         -RestoreResult $script:S.RestoreResult -Verdict $script:S.Verdict -Capture $capture -BundleCheck $script:S.BundleCheck -LatencyMon $script:S.LatencyMonFile
     # T.7 load check, automated: the console's own CPU time and wall time for the session.
     $me = Get-Process -Id $PID
     $report['LaunchMode'] = $script:S.LaunchMode
-    $report['ConsoleLoad'] = [ordered]@{ CpuSeconds = [Math]::Round($me.TotalProcessorTime.TotalSeconds, 1); WallSeconds = [Math]::Round(((Get-Date) - $script:S.SessionStart).TotalSeconds, 0) }
+    $report['ConsoleLoad'] = [ordered]@{ CpuSeconds = [Math]::Round($me.TotalProcessorTime.TotalSeconds, 1); WallSeconds = $timing.WallSeconds }
     [string[]]$problems = Test-SessionReport -Report $report
     foreach ($p in @($problems | Where-Object { $_ })) { Write-ConsoleLog ("[WARN] report: {0}" -f $p) }
     $path = Write-SessionJson -Name 'v4-report.json' -InputObject $report
@@ -1083,6 +1701,44 @@ function Get-GpuFixScope {
     return 'Display'
 }
 
+function Show-GpuNextStep {
+    <#
+        Review P5 fix 1 (ANSWER-P5, conditions 2 and 3). Where the GPU steering fix ends, the screen says what to do next, and the next
+        click of Start racing starts the race: GpuAutoFixDone stays set, so the ask does not come again in this session.
+        Done and Nothing are followed by a new check, whose run banner shows the sentence; the others show it at once.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [ValidateSet('Done', 'Nothing', 'Declined', 'Cancelled', 'Failed')] [string] $End, [AllowNull()] [string] $FailTitle, [AllowNull()] [string] $FailText)
+    Write-ConsoleLog ('GPU steering: {0}. The next click of Start racing starts the race.' -f $End)
+    if ($End -eq 'Failed') {
+        Show-Banner -Kind Bad -Title $FailTitle -Text ('{0} {1}' -f $FailText, (Get-SimRigString -Key 'Main_Gpu_Failed_Text')).Trim()
+        return
+    }
+    $title = Get-SimRigString -Key ('Main_Gpu_{0}_Title' -f $End)
+    $text = Get-SimRigString -Key ('Main_Gpu_{0}_Text' -f $End)
+    if ($End -in @('Done', 'Nothing')) { $script:S.RunBanner = @{ Title = $title; Text = $text; Row = $null }; return }
+    Show-Banner -Kind Warn -Title $title -Text $text
+}
+
+function Invoke-TuningConfirmAnswer {
+    <# The two buttons of the confirm box. Apply goes on to what the box was asked for; Cancel closes it, and for the GPU steering ask says what to do next. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [ValidateSet('Apply', 'Cancel')] [string] $Answer)
+    $pending = $script:S.PendingConfirm
+    $script:S.PendingConfirm = $null
+    if ($Answer -eq 'Cancel') {
+        $script:S.TuningTicked = $null
+        Show-TuningConfirm -Visible $false
+        if ($pending -eq 'FixGpu') { Show-GpuNextStep -End Declined }
+        return
+    }
+    if ($pending -eq 'FixGpu') { Invoke-FixGpu -Confirmed }
+    # Step 7b: the first ask of Apply tuning (the tick list), then the second ask.
+    elseif ($pending -eq 'TuningTick') { Invoke-ApplyTuningFlow -Ticked }
+    elseif ($pending -eq 'ApplyTuning') { Invoke-ApplyTuningFlow -Confirmed }
+    else { Show-TuningConfirm -Visible $false }
+}
+
 function Invoke-FixGpu {
     <#
         One elevated FixGpu step: writes the known-good steering to the present
@@ -1110,7 +1766,7 @@ function Invoke-FixGpu {
     [void](New-Item -ItemType Directory -Path $dir -Force)
     # Text 21 of PUSH2-TEXTS-FOR-RICK-2026-10-03.md (Rick's "Yes").
     Show-Heading -Title 'Fix GPU steering' -Subtitle 'Writing the GPU interrupt steering of this rig. Approve the Windows prompt.'
-    Invoke-ElevatedStep -Operation FixGpu -SessionDir $dir -ModeOnCancel $script:S.PreMode -GpuScope (Get-GpuFixScope) -OnDone {
+    Invoke-ElevatedStep -Operation FixGpu -SessionDir $dir -ModeOnCancel $script:S.PreMode -GpuScope (Get-GpuFixScope) -OnCancel { Show-GpuNextStep -End Cancelled } -OnDone {
         param($Result, $Failure)
         $rows = foreach ($r in @($(if ($Result) { $Result.ReadBack } else { @() }))) {
             [pscustomobject]@{ Name = [string]$r.Id; Detail = ('expected {0}' -f $r.Expected); Value = [string]$r.Actual; Source = 'registry read-back'; Verdict = $(if ($r.Match) { 'Pass' } else { 'Fail' }) }
@@ -1122,20 +1778,20 @@ function Invoke-FixGpu {
             Write-ConsoleLog ('GPU steering not fixed: {0}' -f $outcome.Text)
             # beta1-fix, text D2.
             $fail = Get-SimRigActionFailText -Operation FixGpu -Result $Result -Failure $Failure -MarkerPresent $false
-            Show-Banner -Kind Bad -Title $fail.Title -Text $fail.Text
             Show-ButtonSet -Mode $script:S.PreMode
+            Show-GpuNextStep -End Failed -FailTitle $fail.Title -FailText $fail.Text
             return
         }
         if ($outcome.State -eq 'NothingWritten') {
             # beta1-fix, text D5 (Limit 3): exit 0 and no value written, so no device was restarted.
             Write-ConsoleLog 'GPU steering: exit 0, no value written'
-            Show-Banner -Kind Ok -Title 'GPU steering applied' -Text 'Each NVIDIA device already reads back at the policy of this rig. Nothing was written.'
+            Show-GpuNextStep -End Nothing
             Invoke-PreflightRun
             return
         }
         Write-ConsoleLog 'GPU steering written, devices restarted, read back'
         # Text 22 of PUSH2-TEXTS-FOR-RICK-2026-10-03.md (Rick's "Yes").
-        Show-Banner -Kind Ok -Title 'GPU steering applied' -Text 'Each NVIDIA device reads back at the policy of this rig, and was restarted, so the policy is active now. On this rig Windows gives the GPU a new device ID at each restart, so the console checks again at each start. Undo tuning does not put this policy back.'
+        Show-GpuNextStep -End Done
         Invoke-PreflightRun
     }
 }
@@ -1351,7 +2007,7 @@ function Invoke-GpuSteeringAutoFix {
     # Text 23 of PUSH2-TEXTS-FOR-RICK-2026-10-03.md (Rick's "Yes"): the reading shows only "missing or different".
     # Its second sentence changed by beta1-texts (Rick's "T23 box", 2026-10-15): the start writes nothing, it opens the
     # box of Invoke-FixGpu, whose title is GpuFix_ConfirmTitle in SimRig.Strings.ps1.
-    Show-Banner -Kind Warn -Title 'GPU steering needs writing' -Text 'The GPU interrupt steering of this rig is missing or different. Answer the box "Confirm the GPU steering fix" to write it again, then approve the Windows prompt.'
+    Show-Banner -Kind Warn -Title (Get-SimRigString -Key 'Main_Gpu_Ask_Banner_Title') -Text (Get-SimRigString -Key 'Main_Gpu_Ask_Banner_Text')
     Invoke-FixGpu
 }
 
@@ -1373,7 +2029,7 @@ function Invoke-DryRun {
         if ($Failure) { Show-Banner -Kind Bad -Title 'Dry run failed' -Text $Failure; Show-ButtonSet -Mode $mode; return }
         $planned = @($Result.Steps | Where-Object { $_.Status -eq 'WhatIf' }).Count
         $changed = @($Result.ReadBack | Where-Object { -not $_.Match }).Count
-        Show-CheckRow -Title 'Dry run - what Quiet would do' -Row (ConvertTo-QuietViewRow -Result $Result)
+        Show-CheckRow -Title (Get-SimRigString -Key 'Detail_PracticeRunTitle') -Row (ConvertTo-QuietViewRow -Result $Result -QuietItem @($script:Items) -Text (Get-SimRigQuietRowText))
         $kind = if ($changed -eq 0) { 'Info' } else { 'Bad' }
         Show-Banner -Kind $kind -Title 'Dry run' -Text ('{0} changes planned. Machine state after the dry run: {1}.' -f $planned, $(if ($changed -eq 0) { 'unchanged' } else { "$changed items CHANGED - report this" }))
         Show-ButtonSet -Mode $mode
@@ -1442,6 +2098,7 @@ if (-not $script:InstallRootVerdict.IsSafe) {
     $dataErrors = @($dataErrors) + @($installRootMessage)
 }
 
+Write-StartupMark -Name 'AclChecked'
 $ruleLoad = Get-SimRigRuleDocument -Directory (Join-Path $PSScriptRoot 'rules')
 $profileLoad = Get-SimRigProfileDocument -Directory (Join-Path $PSScriptRoot 'profiles')
 $dataErrors = @($dataErrors) + @($ruleLoad.Error) + @($profileLoad.Error)
@@ -1466,72 +2123,306 @@ if ($script:SettingsLoad.Refused) {
 }
 foreach ($settingsNote in @($script:SettingsLoad.Warning)) { Write-ConsoleLog ('  settings: {0}' -f $settingsNote) }
 
+# beta.2 item 11: 45 minutes, or the self-test value. A test value is said in the log, so a log never hides it.
+$script:BetweenLimitMinutes = Get-SimRigBetweenSessionsLimit -TestMinutes $TestSessionTimeoutMinutes
+if ($script:BetweenLimitMinutes -ne 45) { Write-ConsoleLog ((Get-SimRigString -Key 'Log_TestTimeout') -f $script:BetweenLimitMinutes) }
+Write-StartupMark -Name 'DataLoaded'
+$script:StartupMark['Loaded'] = Get-Date
+
+# --------------------------------------------------------------------------
+# beta.2 item 15: the window comes first, and the PC is read once, in a second runspace.
+# Before: the whole reading of the PC (twice) ran here, before any window existed (Loaded 8 to 25 s on the rig).
+# Now: the files and the data load (Loaded), the window is built and shown, and then the PC is read while the window
+# says so. The function below is what the old block did once the reading is there.
+# --------------------------------------------------------------------------
+$script:MachineReady = $false
+$script:MachineCall = $null
+$script:MachineTimer = $null
+$script:MachineStarted = $null
+
 # Blocker 5 (2026-10-02): the steps are in Get-SimRigMachineContext, and the elevated
 # child calls the same function. The child decides what it writes; this window shows it.
-$machineContext = Get-SimRigMachineContext -ProfileDocument @($profileLoad.Document) -MachineName $env:COMPUTERNAME -Settings $script:Settings
-$script:MachineReading = $machineContext.Reading
-$script:RigProfile = $machineContext.RigProfile
-$script:Machine = $machineContext.Machine
-# Blocker 4, push 1 of the unit tune: the tuning buttons and the automatic steering
-# fix write the values of known-good.psd1, so they are only for a profile with the key
-# Values.TuningFromKnownGood. The elevated child refuses the same three operations
-# with the same key (Test-ActionTuningAllowed).
-$script:TuningAllowed = Test-ProfileTuningAllowed -RigProfile $script:RigProfile
-if (-not $script:TuningAllowed) { Write-ConsoleLog '  tuning: This version does not change tuning settings on this PC.' }
-# Push 2 of the unit tune, step 3: on a PC that is not the rig the four tuning rows of the
-# preflight are graded from the rules and the profile of this PC, not from the values of the rig.
-$script:TuningSupport = Get-SimRigTuningSupport -Machine $script:Machine -RigProfile $script:RigProfile
-# Step 7b: Apply tuning and Undo tuning on the rig and on a supported PC (the child decides again),
-# and Undo tuning also where the marker of an earlier Apply is there.
-$script:TuningOffered = @('Rig', 'Supported') -contains [string]$script:TuningSupport.State
-$script:TuningMarkerPresent = Test-Path -LiteralPath $script:Paths.TuningMarker
-if ($script:TuningMarkerPresent) { Write-ConsoleLog ('  tuning: the marker of an Apply is there: {0}' -f $script:Paths.TuningMarker) }
-$script:PreflightValue = Get-SimRigPreflightValue -KnownGood $script:KnownGood -Support $script:TuningSupport `
-    -Rule @($script:RuleDocument) -RigProfile $script:RigProfile -Machine $script:Machine
+function Complete-MachineInit {
+    <# What the start does once the PC has been read (beta.2 item 15): the profile, the tuning state, the tools, the ini folder, the share and the quiet list of this PC. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Context)
+    $script:MachineReading = $Context.Reading
+    $script:RigProfile = $Context.RigProfile
+    $script:Machine = $Context.Machine
+    Write-StartupMark -Name 'MachineRead'
+    # Blocker 4, push 1 of the unit tune: the tuning buttons and the automatic steering
+    # fix write the values of known-good.psd1, so they are only for a profile with the key
+    # Values.TuningFromKnownGood. The elevated child refuses the same three operations
+    # with the same key (Test-ActionTuningAllowed).
+    $script:TuningAllowed = Test-ProfileTuningAllowed -RigProfile $script:RigProfile
+    # Push 2 of the unit tune, step 3: on a PC that is not the rig the four tuning rows of the
+    # preflight are graded from the rules and the profile of this PC, not from the values of the rig.
+    $script:TuningSupport = Get-SimRigTuningSupport -Machine $script:Machine -RigProfile $script:RigProfile
+    # beta.2 item 4: the line only where tuning is not offered (not on the rig, not on a supported PC).
+    if (Test-SimRigTuningNotOffered -Support $script:TuningSupport) { Write-ConsoleLog ('  tuning: {0}' -f (Get-SimRigString -Key 'Log_TuningNotSupported')) }
+    # Step 7b: Apply tuning and Undo tuning on the rig and on a supported PC (the child decides again),
+    # and Undo tuning also where the marker of an earlier Apply is there.
+    $script:TuningOffered = @('Rig', 'Supported') -contains [string]$script:TuningSupport.State
+    $script:TuningMarkerPresent = Test-Path -LiteralPath $script:Paths.TuningMarker
+    if ($script:TuningMarkerPresent) { Write-ConsoleLog ('  tuning: the marker of an Apply is there: {0}' -f $script:Paths.TuningMarker) }
+    $script:PreflightValue = Get-SimRigPreflightValue -KnownGood $script:KnownGood -Support $script:TuningSupport `
+        -Rule @($script:RuleDocument) -RigProfile $script:RigProfile -Machine $script:Machine
 
-# The Tools card (spec 11b). Read once at load, like the machine profile: the
-# card is on the My PC screen and a re-read on every screen change would walk the
-# Uninstall hive for no reason.
-$script:Tools = @()
-# Assign, then wrap: Get-SimRigToolReading returns the comma form, and wrapping the
-# call left the Tools card with one row that was the whole inventory.
-try { $toolRows = Get-SimRigToolReading; $script:Tools = @($toolRows) }
-catch { Write-ConsoleLog ('[WARN] tool inventory unreadable: {0}' -f $_.Exception.Message) }
+    # The Tools card (spec 11b). Read once at load, like the machine profile: the
+    # card is on the My PC screen and a re-read on every screen change would walk the
+    # Uninstall hive for no reason.
+    $script:Tools = @()
+    # Assign, then wrap: Get-SimRigToolReading returns the comma form, and wrapping the
+    # call left the Tools card with one row that was the whole inventory.
+    try { $toolRows = Get-SimRigToolReading; $script:Tools = @($toolRows) }
+    catch { Write-ConsoleLog ('[WARN] tool inventory unreadable: {0}' -f $_.Exception.Message) }
+    Write-StartupMark -Name 'ToolsRead'
 
-# Two paths that used to ship as values in files every user gets: the iRacing ini
-# folder (in known-good.psd1, with the author's Windows user name in it) and the NAS
-# share (this script's own default). Rick's decisions, 2026-09-27. Both are facts
-# about one PC, so both come from the active profile, with discovery's reading as the
-# fallback for a machine that has no profile of its own. Nothing here invents a path:
-# unset stays unset, and each feature that needs one says so rather than guessing.
-# Both sources are asked, every start. The profile wins - it is a value a person
-# checked, and a discovery reader that picked the wrong candidate would silently grade
-# the wrong file. The compare is logged anyway, because a written-down path goes stale
-# the moment the folder moves, and because this is how we learn whether discovery finds
-# an OneDrive-redirected Documents folder on a rig that has one (Rick's choice,
-# 2026-09-27).
-$script:IniDirChoice = Get-SimRigIniDirChoice `
-    -FromProfile ([string](Get-KnownGoodField -Entry $script:RigProfile -Name 'IniDir')) `
-    -Discovered ([string](Get-KnownGoodField -Entry (Get-KnownGoodField -Entry $script:Machine -Name 'IRacing') -Name 'IniDir'))
-$script:IniDir = [string]$script:IniDirChoice.Path
-Write-ConsoleLog ('ini folder: {0} (from {1}). {2}' -f `
-        $(if ($script:IniDir) { $script:IniDir } else { 'none' }), $script:IniDirChoice.Source, $script:IniDirChoice.Note)
-if ($script:IniDirChoice.Mismatch) { Write-ConsoleLog ('[WARN] ini folder mismatch. {0}' -f $script:IniDirChoice.Note) }
-# One seam for both callers: the self-test asks the same function, so the console and
-# the self-test cannot disagree about where a report goes.
-$script:ShareChoice = Get-SimRigShareRoot -Given $NasRoot -RigProfile $script:RigProfile
-$script:NasRoot = [string]$script:ShareChoice.Path
-Write-ConsoleLog ('share: {0} (from the {1})' -f `
-        $(if ($script:NasRoot) { $script:NasRoot } else { 'none set' }), $script:ShareChoice.Source.ToLowerInvariant())
+    # Two paths that used to ship as values in files every user gets: the iRacing ini
+    # folder (in known-good.psd1, with the author's Windows user name in it) and the NAS
+    # share (this script's own default). Rick's decisions, 2026-09-27. Both are facts
+    # about one PC, so both come from the active profile, with discovery's reading as the
+    # fallback for a machine that has no profile of its own. Nothing here invents a path:
+    # unset stays unset, and each feature that needs one says so rather than guessing.
+    # Both sources are asked, every start. The profile wins - it is a value a person
+    # checked, and a discovery reader that picked the wrong candidate would silently grade
+    # the wrong file. The compare is logged anyway, because a written-down path goes stale
+    # the moment the folder moves, and because this is how we learn whether discovery finds
+    # an OneDrive-redirected Documents folder on a rig that has one (Rick's choice,
+    # 2026-09-27).
+    $script:IniDirChoice = Get-SimRigIniDirChoice `
+        -FromProfile ([string](Get-KnownGoodField -Entry $script:RigProfile -Name 'IniDir')) `
+        -Discovered ([string](Get-KnownGoodField -Entry (Get-KnownGoodField -Entry $script:Machine -Name 'IRacing') -Name 'IniDir'))
+    $script:IniDir = [string]$script:IniDirChoice.Path
+    Write-ConsoleLog ('ini folder: {0} (from {1}). {2}' -f `
+            $(if ($script:IniDir) { $script:IniDir } else { 'none' }), $script:IniDirChoice.Source, $script:IniDirChoice.Note)
+    if ($script:IniDirChoice.Mismatch) { Write-ConsoleLog ('[WARN] ini folder mismatch. {0}' -f $script:IniDirChoice.Note) }
+    # One seam for both callers: the self-test asks the same function, so the console and
+    # the self-test cannot disagree about where a report goes.
+    $script:ShareChoice = Get-SimRigShareRoot -Given $NasRoot -RigProfile $script:RigProfile
+    $script:NasRoot = [string]$script:ShareChoice.Path
+    Write-ConsoleLog ('share: {0} (from the {1})' -f `
+            $(if ($script:NasRoot) { $script:NasRoot } else { 'none set' }), $script:ShareChoice.Source.ToLowerInvariant())
 
-$script:Items = Select-QuietItemForMachine -QuietItem $script:AllItems -Machine $script:Machine
-Write-ConsoleLog ('v4.2 load: {0} rule file(s), profile {1}, {2} of {3} quiet items apply, machine reads unavailable: {4}' -f `
-    @($ruleLoad.Path).Count,
-    $(if ($null -ne $script:RigProfile) { $script:RigProfile.Id } else { 'none' }),
-    @($script:Items).Count, @($script:AllItems).Count,
-    $(if (@($script:MachineReading.Unavailable).Count -gt 0) { @($script:MachineReading.Unavailable) -join ', ' } else { 'none' }))
-foreach ($machineNote in @($script:MachineReading.Note)) { Write-ConsoleLog ('  discovery: {0}' -f $machineNote) }
-$script:StartupMark['Loaded'] = Get-Date
+    $script:Items = Select-QuietItemForMachine -QuietItem $script:AllItems -Machine $script:Machine
+    Write-ConsoleLog ('v4.2 load: {0} rule file(s), profile {1}, {2} of {3} quiet items apply, machine reads unavailable: {4}' -f `
+        @($ruleLoad.Path).Count,
+        $(if ($null -ne $script:RigProfile) { $script:RigProfile.Id } else { 'none' }),
+        @($script:Items).Count, @($script:AllItems).Count,
+        $(if (@($script:MachineReading.Unavailable).Count -gt 0) { @($script:MachineReading.Unavailable) -join ', ' } else { 'none' }))
+    foreach ($machineNote in @($script:MachineReading.Note)) { Write-ConsoleLog ('  discovery: {0}' -f $machineNote) }
+    $script:MachineReady = $true
+    Write-StartupMark -Name 'InitDone'
+}
+
+function Start-MachineRead {
+    <#
+        Reads the PC in a second runspace and returns at once, so the window stays live (beta.2 item 15). A 250 ms
+        timer picks up the answer. The runspace loads the same files the window loaded, and runs the same function the
+        elevated child runs, Get-SimRigMachineContext. If the runspace cannot start, the PC is read here, as before.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('this PC', 'read in the background')) { return }
+    if ($null -ne $script:MachineCall) { return }
+    $files = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in @('SimRig.Engine.ps1', 'SimRig.Probe.ps1')) { $files.Add((Join-Path -Path $PSScriptRoot -ChildPath $name)) }
+    foreach ($dir in @('engine', 'discover')) {
+        $dirPath = Join-Path -Path $PSScriptRoot -ChildPath $dir
+        if (Test-Path -LiteralPath $dirPath) {
+            foreach ($file in Get-ChildItem -LiteralPath $dirPath -Filter *.ps1 -File | Sort-Object -Property Name) { $files.Add($file.FullName) }
+        }
+    }
+    $read = { Get-SimRigMachineContext -ProfileDocument @($profileLoad.Document) -MachineName $env:COMPUTERNAME -Settings $script:Settings }
+    $start = {
+        Start-SimRigBackgroundCall -ScriptFile @($files.ToArray()) -Command 'Get-SimRigMachineContext' -Parameter @{
+            ProfileDocument = @($profileLoad.Document); MachineName = [string]$env:COMPUTERNAME; Settings = $script:Settings
+        }
+    }
+    $began = Start-MachineContextRead -Start $start -Read $read
+    $script:MachineCall = $began.Call
+    if ($null -eq $script:MachineCall) { Complete-MachineImmediate -Context $began.Context; return }
+    $script:MachineStarted = Get-Date
+    $script:MachineTimer = [System.Windows.Threading.DispatcherTimer]::new()
+    $script:MachineTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+    $script:MachineTimer.Add_Tick({ Invoke-UiSafe -What 'Machine read' -Action { Receive-MachineRead } })
+    $script:MachineTimer.Start()
+}
+
+function Start-MachineContextRead {
+    <#
+        Review P6 fix 1. Starts the background reading with -Start. A start that throws or gives no call is read at once on this
+        thread with -Read, and the log says so. Returns Call (the handle, or $null) and Context (the reading, when it was read here).
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [scriptblock] $Start, [Parameter(Mandatory)] [scriptblock] $Read)
+    try {
+        $call = & $Start
+        if ($null -ne $call) { return [pscustomobject]@{ Call = $call; Context = $null } }
+    }
+    catch { Write-ConsoleLog ((Get-SimRigString -Key 'Log_MachineReadFallback') -f $_.Exception.Message) }
+    # Review P6 round 2, fix 1: a read that throws here is the end of the choices. Context $null: the caller shows "could not be read".
+    try { return [pscustomobject]@{ Call = $null; Context = (& $Read) } }
+    catch {
+        Write-ConsoleLog ((Get-SimRigString -Key 'Log_MachineReadFailed') -f $_.Exception.Message)
+        return [pscustomobject]@{ Call = $null; Context = $null }
+    }
+}
+
+function Show-MachineReadFailed {
+    <# The reading failed on every way (review P6 round 2, fix 1): the screen "This PC could not be read" with Check again. The log line is written where the failure was caught. #>
+    [CmdletBinding()]
+    param()
+    $script:MainBusyKind = 'ReadFailed'
+    Show-ButtonSet -Mode Busy
+}
+
+function Complete-MachineImmediate {
+    <# A reading that was made at once on the window thread: finish the start with it, or, when it is $null, show "could not be read". #>
+    [CmdletBinding()]
+    param([AllowNull()] $Context)
+    if ($null -eq $Context) { Show-MachineReadFailed; return }
+    Complete-MachineStart -Context $Context
+}
+
+function Get-MachineContextFromReceive {
+    <#
+        RIG-RESULT-P8 blocker 1. The answer of the background call, whatever shape it came in (the object itself, a PSObject wrapper, or a
+        collection or array that holds it with other output): the last item that has a Reading. $null when none has, so the caller reads
+        again on the window thread. Under StrictMode 3.0 a missing property throws, so the properties are asked for, not read.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] $Value)
+    if ($null -eq $Value) { return $null }
+    $items = @($Value)
+    for ($i = $items.Count - 1; $i -ge 0; $i--) {
+        $item = $items[$i]
+        if ($null -eq $item) { continue }
+        $names = @($item.PSObject.Properties.Name)
+        # The caller reads Reading.Unavailable: a Reading without that property is the same fault as no Reading.
+        if ($names -contains 'Reading' -and $null -ne $item.Reading -and @($item.Reading.PSObject.Properties.Name) -contains 'Unavailable') { return $item }
+    }
+    return $null
+}
+
+function Resolve-MachineContext {
+    <#
+        Review P6 fixes 1 and 2. The background reading is done: take it with -Receive. A receive that throws or gives nothing is read
+        again on this thread with -Read (the log says so). A reading that has Unavailable blocks which a window-thread reading does
+        not have (the strings or the child log were not loaded in the second runspace; the screen, adapter and Bluetooth reads never
+        run there) is read again on this thread, both lists are logged, and the second is used.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Call, [Parameter(Mandatory)] [scriptblock] $Receive, [Parameter(Mandatory)] [scriptblock] $Read)
+    $context = $null
+    try { $context = Get-MachineContextFromReceive -Value (& $Receive $Call) }
+    catch { Write-ConsoleLog ((Get-SimRigString -Key 'Log_MachineReadFallback') -f $_.Exception.Message) }
+    if ($null -eq $context) {
+        # Review P6 round 2, fix 1: the window-thread read has no timer behind it, so a throw here must end on the "could not be read" screen.
+        # REVIEW-P8 round 4, nit 1: the window-thread result is checked the same way, so a result with no Reading ends on the
+        # "could not be read" screen and not on the spinner.
+        try { return (Get-MachineContextFromReceive -Value (& $Read)) }
+        catch {
+            Write-ConsoleLog ((Get-SimRigString -Key 'Log_MachineReadFailed') -f $_.Exception.Message)
+            return $null
+        }
+    }
+    # RIG-RESULT-P8 blocker 1: nothing after the receive may end the start with a throw. There is no try in this part, and none is needed:
+    # Get-MachineContextFromReceive has already checked that the context has a Reading with an Unavailable property (REVIEW-P8 round 4, nit 2).
+    # Only the second read (-Read) can throw here, and it has its own try below.
+    $background = @($context.Reading.Unavailable | Where-Object { $_ })
+    if ($background.Count -eq 0) { return $context }
+    try { $window = & $Read }
+    catch {
+        # The second reading is only an improvement: when it throws, the background reading stays.
+        Write-ConsoleLog ((Get-SimRigString -Key 'Log_MachineReadKept') -f ($background -join ', '), $_.Exception.Message)
+        return $context
+    }
+    $window = Get-MachineContextFromReceive -Value $window
+    if ($null -eq $window) {
+        Write-ConsoleLog ((Get-SimRigString -Key 'Log_MachineReadKept') -f ($background -join ', '), 'the window-thread reading has no Reading')
+        return $context
+    }
+    $here = @($window.Reading.Unavailable | Where-Object { $_ })
+    # Review P6 round 2, nit 3: one line for each choice.
+    if (@($background | Where-Object { $here -notcontains $_ }).Count -gt 0) {
+        Write-ConsoleLog ((Get-SimRigString -Key 'Log_MachineReadUnavailable') -f 'second reading', ($background -join ', '), ($here -join ', '))
+        return $window
+    }
+    Write-ConsoleLog ((Get-SimRigString -Key 'Log_MachineReadKept') -f ($background -join ', '), ('the window-thread reading has the same parts unavailable: ' + ($here -join ', ')))
+    return $context
+}
+
+function Receive-MachineRead {
+    <# Timer tick: when the background reading is done, take it. After 60 s without an answer, say so and offer Check again (review P6 fix 5). #>
+    [CmdletBinding()]
+    param()
+    $call = $script:MachineCall
+    if ($null -eq $call) { $script:MachineTimer.Stop(); return }
+    if (-not (Test-SimRigBackgroundCall -Call $call)) {
+        if (((Get-Date) - $script:MachineStarted).TotalSeconds -gt 60) {
+            $script:MachineTimer.Stop()
+            $script:MachineCall = $null
+            try { [void]$call.PowerShell.BeginStop($null, $null) } catch { Write-Verbose ('machine read not stopped: {0}' -f $_.Exception.Message) }
+            Write-ConsoleLog ((Get-SimRigString -Key 'Log_MachineReadTooLong') -f 60)
+            $script:MainBusyKind = 'ReadFailed'
+            Show-ButtonSet -Mode Busy
+        }
+        return
+    }
+    $script:MachineTimer.Stop()
+    $script:MachineCall = $null
+    $read = { Get-SimRigMachineContext -ProfileDocument @($profileLoad.Document) -MachineName $env:COMPUTERNAME -Settings $script:Settings }
+    $context = Resolve-MachineContext -Call $call -Receive { param($c) Receive-SimRigBackgroundCall -Call $c } -Read $read
+    Complete-MachineImmediate -Context $context
+}
+
+function Invoke-MachineReadAgain {
+    <# The button Check again of the screen that says the PC could not be read: starts the reading once more. #>
+    [CmdletBinding()]
+    param()
+    $script:MainBusyKind = 'Reading'
+    Show-Heading -Title (Get-SimRigString -Key 'Startup_ReadingTitle') -Subtitle (Get-SimRigString -Key 'Startup_ReadingLine')
+    Show-ButtonSet -Mode Busy
+    Start-MachineRead
+}
+
+function Complete-MachineStart {
+    <# The reading is there: finish the init, then show what the start shows (the unfinished session, or the first check). #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Context)
+    Complete-MachineInit -Context $Context
+    $marker = Read-SimRigJson -Path $script:Paths.ActiveMarker
+    if ($null -ne $marker) {
+        Show-UnfinishedStartup -Marker $marker
+        if ($StartupReport) { Complete-Startup }
+        return
+    }
+    Invoke-PreflightRun
+}
+
+function Show-UnfinishedStartup {
+    <# A session was quieted and never restored (crash, power cut, closed window). Shown once the PC is read, because its buttons need the quiet list. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Marker)
+    $unfinished = Get-SimRigUnfinishedStartup -Marker $Marker
+    # SessionDir comes straight from the marker, as before: the O2 audit of the elevated step's session
+    # folder (TuningGuard.Tests.ps1) names exactly this assignment, and the child checks the value.
+    $script:S.SessionDir = $Marker.SessionDir
+    $script:S.Stamp = $Marker.SessionId
+    # SessionStart too. It was left $null here, and the report write threw on it after a restore that
+    # had worked (rig, 2026-11-08). $null when the marker has no usable QuietAt: the report copes with
+    # that (Get-SimRigReportTiming).
+    $script:S.SessionStart = $unfinished.SessionStart
+    Write-ConsoleLog ('unfinished session {0} found at start (quieted {1}); session start {2}' -f $unfinished.SessionId, $unfinished.QuietAtText, $(if ($script:S.SessionStart) { 'taken from the marker' } else { 'unknown' }))
+    Show-Heading -Title 'Unfinished session' -Subtitle ('Session {0} was quieted at {1} and never restored.' -f $unfinished.SessionId, $unfinished.QuietAtText)
+    Show-Banner -Kind Warn -Title (Get-SimRigString -Key 'Banner_StillOnTitle') -Text (Get-SimRigString -Key 'Unfinished_Text')
+    foreach ($n in 1..3) { Show-StepState -Step $n -State Done -Text '' }
+    Show-StepState -Step 4 -State Current -Text 'needed'
+    Add-MainScreenFact -Key 'Unfinished' -Value $true
+    Show-ButtonSet -Mode $unfinished.Mode
+}
+
 
 $window = Initialize-ConsoleView -Xaml $script:ConsoleXaml
 $script:StartupMark['WindowBuilt'] = Get-Date
@@ -1999,7 +2890,7 @@ function Complete-HardFaultTrace {
     if ($operation -eq 'TraceStart') {
         $script:S.TraceRunning = $ok
         if ($ok) { Show-Banner -Kind Ok -Title 'Trace running' -Text (Get-SimRigString -Key 'MyPc_HardFaultRunning') }
-        else { Show-Banner -Kind Warn -Title 'Trace not started' -Text $(if ($why) { $why } else { 'The trace did not start.' }) }
+        else { Show-Banner -Kind Warn -Title (Get-SimRigString -Key 'Banner_TraceNotStarted') -Text $(if ($why) { $why } else { Get-SimRigString -Key 'Banner_TraceNotStartedText' }) }
     }
     else {
         $script:S.TraceRunning = $false
@@ -2019,19 +2910,94 @@ function Complete-HardFaultTrace {
             Show-Banner -Kind Ok -Title 'Trace read' -Text $text
         }
         else {
-            Show-Banner -Kind Warn -Title 'Trace not read' -Text $(if ($why) { $why } else { 'The trace stopped but could not be read.' })
+            Show-Banner -Kind Warn -Title (Get-SimRigString -Key 'Banner_TraceNotRead') -Text $(if ($why) { $why } else { Get-SimRigString -Key 'Banner_TraceNotReadText' })
         }
     }
     Update-HardFaultTraceCard
 }
 
-# Continue closes the first-run card and shows what is underneath it. It used to
-# call Show-Screen -Name 'ScreenMain', and ScreenMain is not one of the six screens
-# that function takes - the ValidateSet refused it, so the click threw into
-# Invoke-UiSafe and the card stayed where it was. Hide-V42Screen is the honest verb
-# for what the button does. Reaching the six screens is a v4.3 item (C1); this adds
-# no way in and takes none away.
-$script:View['BtnFirstRunContinue'].Add_Click({ Invoke-UiSafe -What 'First run continue' -Action { Hide-V42Screen } })
+# The first run (beta.2 P6b, item C1). The card shows once, when the settings engine says it is the first run (no settings file) and no
+# marker says it was seen. Continue writes the marker and shows the main screen; it writes no settings file. The GPU steering ask waits
+# for the first click of Start (P5.8), so nothing opens behind the card.
+$script:GuideUrl = 'https://github.com/rcsracing93/simrig-console#readme'
+$script:IssueUrl = 'https://github.com/rcsracing93/simrig-console/issues/new'
+$script:FirstRunShown = $false
+
+function Get-FirstRunMarkerPath {
+    <# The file that says the first-run card was seen, beside the settings file. #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    return (Join-Path -Path (Split-Path -Path $script:Paths.Settings -Parent) -ChildPath 'first-run-seen.txt')
+}
+
+function Test-FirstRunNeeded {
+    <# True when the settings engine had no settings file at the start (first run) and the card was not seen before. #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    if ($StartupReport) { return $false }
+    if ($script:FirstRunShown) { return $false }
+    if ($null -ne $script:SettingsRaw) { return $false }
+    if (Test-Path -LiteralPath (Get-FirstRunMarkerPath) -PathType Leaf) { return $false }
+    return $true
+}
+
+function Show-FirstRunIfNeeded {
+    <# After the first check: the first-run card, once. #>
+    [CmdletBinding()]
+    param()
+    if (-not (Test-FirstRunNeeded)) { return }
+    $script:FirstRunShown = $true
+    Show-FirstRunSessionPath -Path ([string]$script:Settings.SavePath.Session)
+    Show-Screen -Name 'ScreenFirstRun'
+    Write-ConsoleLog 'first run: the first-run card is shown (no settings file, no marker)'
+}
+
+function Complete-FirstRun {
+    <# Continue: the card is seen. The marker is written, so the card does not come back, and the main screen shows. #>
+    [CmdletBinding()]
+    param()
+    try {
+        $marker = Get-FirstRunMarkerPath
+        [void](New-Item -ItemType Directory -Path (Split-Path -Path $marker -Parent) -Force)
+        [System.IO.File]::WriteAllText($marker, ('first run card seen {0}' -f (Format-SimRigTime -Time (Get-Date))))
+    }
+    catch { Write-ConsoleLog ('[WARN] the first-run marker was not written: {0}' -f $_.Exception.Message) }
+    Show-Screen -Name 'ScreenHome'
+    Invoke-MainScreenRefresh
+}
+
+function Open-SimRigUrl {
+    <# Opens a web page in the default browser. Only an https address; a link is never built from user input. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Url)
+    # Review P6b fix 3: only the two addresses of the constants above are opened; a pattern that has no end would accept others.
+    if ($Url -cnotin @($script:GuideUrl, $script:IssueUrl)) { Write-ConsoleLog ('[WARN] a link that is not the SimRig page was refused: {0}' -f $Url); return }
+    [void](Start-Process -FilePath $Url -PassThru)
+}
+
+function Show-FirstRunFolderNote {
+    <# Change folder: SimRig has no folder picker. It says which file holds the folder and what to change. #>
+    [CmdletBinding()]
+    param()
+    $settingsPath = [string]$script:Paths.Settings
+    $key = if (Test-Path -LiteralPath $settingsPath -PathType Leaf) { 'FirstRun_ChangeFolderNote' } else { 'FirstRun_ChangeFolderNoFile' }
+    $note = Get-SimRigViewElement -Name 'TxtFirstRunFolderNote'
+    if ($null -eq $note) { return }
+    $note.Text = (Get-SimRigString -Key $key) -f $settingsPath
+    $note.Visibility = [System.Windows.Visibility]::Visible
+}
+
+$script:View['BtnFirstRunContinue'].Add_Click({ Invoke-UiSafe -What 'First run continue' -Action { Complete-FirstRun } })
+$script:View['BtnFirstRunChangeFolder'].Add_Click({ Invoke-UiSafe -What 'First run change folder' -Action { Show-FirstRunFolderNote } })
+$script:View['BtnFirstRunGuide'].Add_Click({ Invoke-UiSafe -What 'Open the guide' -Action { Open-SimRigUrl -Url $script:GuideUrl } })
+$script:View['BtnOpenIssueForm'].Add_Click({ Invoke-UiSafe -What 'Open a rig report' -Action { Open-SimRigUrl -Url $script:IssueUrl } })
+$script:View['BtnBackMyPc'].Add_Click({ Invoke-UiSafe -What 'Back' -Action { Show-Screen -Name 'ScreenHome'; Invoke-MainScreenRefresh } })
+$script:View['BtnBackGaps'].Add_Click({ Invoke-UiSafe -What 'Back' -Action { Show-Screen -Name 'ScreenHome'; Invoke-MainScreenRefresh } })
+$script:View['BtnBackScore'].Add_Click({ Invoke-UiSafe -What 'Back' -Action { Show-Screen -Name 'ScreenHome'; Invoke-MainScreenRefresh } })
+$script:View['BtnBackShare'].Add_Click({ Invoke-UiSafe -What 'Back' -Action { Show-Screen -Name 'ScreenHome'; Invoke-MainScreenRefresh } })
+$script:View['BtnBackAbout'].Add_Click({ Invoke-UiSafe -What 'Back' -Action { Show-Screen -Name 'ScreenHome'; Invoke-MainScreenRefresh } })
 $script:View['BtnExportGaps'].Add_Click({ Invoke-UiSafe -What 'Export gaps' -Action { Show-ShareScreen } })
 $script:View['BtnCheckUpdate'].Add_Click({ Invoke-UiSafe -What 'Check for updates' -Action { Invoke-CheckUpdate } })
 $script:View['BtnSaveReport'].Add_Click({ Invoke-UiSafe -What 'Save report' -Action { Invoke-SaveRigReport } })
@@ -2051,23 +3017,13 @@ $script:View['BtnUndoTuning'].Add_Click({ Invoke-UiSafe -What 'Undo tuning' -Act
 # One dialog, two flows. The Apply button asks which one put it on screen rather
 # than assuming, because a button wired to the wrong flow would apply something the
 # user was not shown.
-$script:View['BtnTuningConfirmApply'].Add_Click({ Invoke-UiSafe -What 'Apply (confirmed)' -Action {
-            $pending = $script:S.PendingConfirm
-            $script:S.PendingConfirm = $null
-            if ($pending -eq 'FixGpu') { Invoke-FixGpu -Confirmed }
-            # Step 7b: the first ask of Apply tuning (the tick list), then the second ask.
-            elseif ($pending -eq 'TuningTick') { Invoke-ApplyTuningFlow -Ticked }
-            elseif ($pending -eq 'ApplyTuning') { Invoke-ApplyTuningFlow -Confirmed }
-            else { Show-TuningConfirm -Visible $false }
-        } })
-$script:View['BtnTuningConfirmCancel'].Add_Click({ Invoke-UiSafe -What 'Cancel' -Action {
-            $script:S.PendingConfirm = $null
-            $script:S.TuningTicked = $null
-            Show-TuningConfirm -Visible $false
-        } })
+$script:View['BtnTuningConfirmApply'].Add_Click({ Invoke-UiSafe -What 'Apply (confirmed)' -Action { Invoke-TuningConfirmAnswer -Answer Apply } })
+$script:View['BtnTuningConfirmCancel'].Add_Click({ Invoke-UiSafe -What 'Cancel' -Action { Invoke-TuningConfirmAnswer -Answer Cancel } })
 $script:View['BtnDryRun'].Add_Click({ Invoke-UiSafe -What 'Dry run' -Action { Invoke-DryRun } })
 $script:View['BtnEndSession'].Add_Click({ Invoke-UiSafe -What 'End session' -Action { Stop-RaceWatch } })
 $script:View['BtnRestore'].Add_Click({ Invoke-UiSafe -What 'Restore' -Action { Invoke-RestoreRun -Operation Restore } })
+$script:View['BtnRaceAnyway'].Add_Click({ Invoke-UiSafe -What 'Race anyway' -Action { Invoke-RaceAnyway } })
+$script:View['BtnQuietAgain'].Add_Click({ Invoke-UiSafe -What 'Quiet again' -Action { Invoke-QuietAgain } })
 $script:View['BtnUndo'].Add_Click({ Invoke-UiSafe -What 'Undo' -Action { Invoke-RestoreRun -Operation Undo } })
 $script:View['BtnFix'].Add_Click({
         Invoke-UiSafe -What 'Fix' -Action {
@@ -2081,11 +3037,219 @@ $script:View['BtnOpenFolder'].Add_Click({ Invoke-UiSafe -What 'Open folder' -Act
 $script:View['BtnOpenReport'].Add_Click({ Invoke-UiSafe -What 'Open report' -Action { if ($script:S.SessionDir) { [void](Start-Process -FilePath 'notepad.exe' -ArgumentList ('"{0}"' -f (Join-Path $script:S.SessionDir 'v4-report.json')) -PassThru) } } })
 $script:View['BtnOpenLog'].Add_Click({ Invoke-UiSafe -What 'Open log' -Action { [void](Start-Process -FilePath 'notepad.exe' -ArgumentList ('"{0}"' -f $script:LogPath) -PassThru) } })
 
+# --------------------------------------------------------------------------
+# The main screen (design C, beta.2 P5): the one main button, the links, the More menu and the details.
+# They run the handlers that already exist: the old buttons are in the tree, not shown, and a click on the new
+# control raises the click of the old one (Get-MainActionButtonName says which).
+# --------------------------------------------------------------------------
+function Invoke-ViewButtonClick {
+    <# Raises the click of a button of the window, so that its existing handler runs (the old buttons are in the tree, not shown). #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Name)
+    $script:View[$Name].RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+}
+
+function Invoke-MainAction {
+    <# Runs what a button or a link of the main screen stands for. An action that is not known does nothing. #>
+    [CmdletBinding()]
+    param([AllowNull()] [string] $Action)
+    if ([string]::IsNullOrWhiteSpace($Action)) { return }
+    if ($Action -eq 'ShowDetails') { Show-DetailsOverlay -Visible $true; return }
+    if ($Action -eq 'CheckAgain') { Invoke-MachineReadAgain; return }
+    # Review P5 fix 7: nothing that changes Windows starts while the PC is still being read.
+    if (-not $script:MachineReady) { Write-ConsoleLog ((Get-SimRigString -Key 'Main_BusyReading') + ' (' + $Action + ')'); return }
+    $withTools = ($script:View.ContainsKey('ChkTools') -and $script:View['ChkTools'].IsChecked -eq $true)
+    $name = Get-MainActionButtonName -Action $Action -WithTools $withTools
+    $button = if ($script:View.ContainsKey($name)) { $script:View[$name] } else { $null }
+    if ($null -eq $button) { Write-ConsoleLog ('[WARN] main screen: no button {0} for the action {1}' -f $name, $Action); return }
+    Invoke-ViewButtonClick -Name $name
+}
+
+function Invoke-MoreAction {
+    <# One item of the More menu. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Key)
+    # Review P5 fix 7: while the PC is read, only these three may run. The rest would use a quiet list that is not there yet.
+    if (-not $script:MachineReady -and @('Details', 'OpenLog', 'About') -notcontains $Key) { Write-ConsoleLog ((Get-SimRigString -Key 'Main_BusyReading') + ' (' + $Key + ')'); return }
+    switch ($Key) {
+        'Details' { Show-DetailsOverlay -Visible $true }
+        'DryRun' { Invoke-ViewButtonClick -Name 'BtnDryRun' }
+        'Share' { Show-ShareScreen }
+        'OpenLog' { Invoke-ViewButtonClick -Name 'BtnOpenLog' }
+        'OpenFolder' { Open-SessionFolder }
+        'FixGpu' { Invoke-ViewButtonClick -Name 'BtnFixGpu' }
+        'ApplyTuning' { Invoke-ViewButtonClick -Name 'BtnApplyTuning' }
+        'UndoTuning' { Invoke-ViewButtonClick -Name 'BtnUndoTuning' }
+        'MyPc' { Show-MyPcScreen }
+        'Gaps' { Show-GapsScreen }
+        'Score' { Show-ScoreScreen }
+        'About' { Show-AboutScreen }
+        'Undo' { Invoke-ViewButtonClick -Name 'BtnUndo' }
+    }
+}
+
+function Get-MoreMenuEntry {
+    <#
+        The items of the More menu for this PC, in order, each with its key, its strings key and whether it shows. While the PC is read
+        only Show details, Open log and About show (review P5 fix 7); the Fix GPU steering item shows on a profile that allows tuning only.
+    #>
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param()
+    $ready = [bool]$script:MachineReady
+    $entry = @(
+        @{ Key = 'Details'; Text = 'Main_More_Details'; Show = $true }
+        @{ Key = 'DryRun'; Text = 'Main_More_DryRun'; Show = $ready }
+        @{ Key = 'Share'; Text = 'Main_More_Share'; Show = $ready }
+        @{ Key = 'OpenLog'; Text = 'Main_More_OpenLog'; Show = $true }
+        @{ Key = 'OpenFolder'; Text = 'Main_More_OpenFolder'; Show = $ready }
+        @{ Key = 'FixGpu'; Text = 'Main_More_FixGpu'; Show = ($ready -and [bool]$script:TuningAllowed) }
+        @{ Key = 'ApplyTuning'; Text = 'Main_More_ApplyTuning'; Show = ($ready -and [bool]$script:TuningOffered) }
+        @{ Key = 'UndoTuning'; Text = 'Main_More_UndoTuning'; Show = ($ready -and ([bool]$script:TuningOffered -or [bool]$script:TuningMarkerPresent)) }
+        @{ Key = 'MyPc'; Text = 'Main_More_MyPc'; Show = $ready }
+        @{ Key = 'Gaps'; Text = 'Main_More_Gaps'; Show = $ready }
+        @{ Key = 'Score'; Text = 'Main_More_Score'; Show = $ready }
+        @{ Key = 'About'; Text = 'Main_More_About'; Show = $true }
+        @{ Key = 'Undo'; Text = 'Main_More_Undo'; Show = $ready }
+    )
+    return , @($entry)
+}
+
+function Open-MoreMenu {
+    <# Builds the More menu and opens it under the More button. Built each time, so the tuning items follow what this PC offers. #>
+    [CmdletBinding()]
+    param()
+    $menu = [System.Windows.Controls.ContextMenu]::new()
+    # Assign, then use: Get-MoreMenuEntry returns the comma form.
+    $entry = Get-MoreMenuEntry
+    foreach ($e in $entry) {
+        if (-not $e.Show) { continue }
+        $item = [System.Windows.Controls.MenuItem]::new()
+        $item.Header = Get-SimRigString -Key $e.Text
+        $item.Tag = [string]$e.Key
+        $item.Add_Click({ $script:MoreClickKey = [string]$this.Tag; Invoke-UiSafe -What 'More menu' -Action { Invoke-MoreAction -Key $script:MoreClickKey } })
+        [void]$menu.Items.Add($item)
+    }
+    $more = $script:View['BtnMore']
+    $menu.PlacementTarget = $more
+    $menu.Placement = [System.Windows.Controls.Primitives.PlacementMode]::Bottom
+    $more.ContextMenu = $menu
+    $menu.IsOpen = $true
+}
+
+function Set-DetailsAllLink {
+    <# The link of the details list: "Show the N other checks", and then "Show fewer". Its words follow the state of the list. #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('the details link', 'set words')) { return }
+    if (-not $script:View.ContainsKey('BtnDetailsAll')) { return }
+    $rest = @($script:S.Check | Where-Object { $_.Verdict -ne 'Fail' -and $_.Verdict -ne 'Warn' -and $_.Verdict -ne 'Manual' }).Count
+    $script:View['BtnDetailsAll'].Content = if ([bool]$script:S['DetailsAll']) { Get-SimRigString -Key 'Detail_ShowFewer' } else { (Get-SimRigString -Key 'Detail_ShowRest') -f $rest }
+    $script:View['BtnDetailsAll'].Visibility = if ($rest -gt 0) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+}
+
+function Switch-DetailsAll {
+    <# The link of the details list: show the rest of the checks, or fewer. #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('the details list', 'switch')) { return }
+    $script:S['DetailsAll'] = -not [bool]$script:S['DetailsAll']
+    $rows = ConvertTo-PreflightDetailRow -Check $script:S.Check -Text $script:SimRigStrings -ShowAll:([bool]$script:S['DetailsAll'])
+    Show-CheckRow -Title 'Checks' -Row @($rows)
+    Set-DetailsAllLink
+}
+
+function Open-ChangesPanel {
+    <# The pill of the status bar: opens the panel "What SimRig changes", or closes it when it is open (a second click). #>
+    [CmdletBinding()]
+    param()
+    $overlay = $script:View['PanelOverlay']
+    if ($overlay.Visibility -eq [System.Windows.Visibility]::Visible) { Show-ChangesPanel -Panel $null -Visible $false; return }
+    $state = if ($script:MainLastMode) { Get-MainScreenState -Mode ([string]$script:MainLastMode) -BusyKind $script:MainBusyKind -Unfinished ($script:MainFacts.ContainsKey('Unfinished') -and $script:MainFacts['Unfinished'] -eq $true) } else { 'Ready' }
+    $panel = Get-SimRigChangesPanel -Item @($script:Items) -Plain (Get-KnownGoodField -Entry $script:KnownGood -Name 'QuietPlain') -Phase (Get-ChangesPanelPhase -State $state) `
+        -Text $script:SimRigStrings -Facts $script:MainFacts
+    Show-ChangesPanel -Panel $panel -Visible $true
+    $script:View['BtnPanelClose'].Content = Get-SimRigString -Key 'Panel_Close'
+}
+
+function Update-ChangesPanel {
+    <# When the panel is open, builds it again for the state of the screen now (the state changed under it). A closed panel is left closed. #>
+    [CmdletBinding()]
+    param()
+    $overlay = $script:View['PanelOverlay']
+    if ($null -eq $overlay -or $overlay.Visibility.ToString() -ne 'Visible') { return }
+    $state = if ($script:MainLastMode) { Get-MainScreenState -Mode ([string]$script:MainLastMode) -BusyKind $script:MainBusyKind -Unfinished ($script:MainFacts.ContainsKey('Unfinished') -and $script:MainFacts['Unfinished'] -eq $true) } else { 'Ready' }
+    $panel = Get-SimRigChangesPanel -Item @($script:Items) -Plain (Get-KnownGoodField -Entry $script:KnownGood -Name 'QuietPlain') -Phase (Get-ChangesPanelPhase -State $state) `
+        -Text $script:SimRigStrings -Facts $script:MainFacts
+    Show-ChangesPanel -Panel $panel -Visible $true
+}
+
+function Invoke-EscapeKey {
+    <#
+        The Escape key closes what is open on top, one layer for each press (review P6 notes, P6b item C11): the confirm box (as Cancel,
+        so the GPU ask says what to do next), the uninstall box, the panel, the details. Returns $true when it closed something.
+        Enter is not handled here: a box that changes Windows is never confirmed by a key.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    $open = { param([string] $Name) $e = $script:View[$Name]; ($null -ne $e -and $e.Visibility.ToString() -eq 'Visible') }
+    if (& $open 'TuningConfirmDialog') { Invoke-TuningConfirmAnswer -Answer Cancel; return $true }
+    if (& $open 'UninstallDialog') { Show-UninstallDialog -Visible $false; return $true }
+    # Review P6b fix 1: the panel and the details come before a screen. The status bar stays visible on every screen, so the panel opens
+    # over a screen from its pill, and the details from the More menu. The top layer closes first: confirm box, uninstall box, panel,
+    # details, screen.
+    if (& $open 'PanelOverlay') { Show-ChangesPanel -Panel $null -Visible $false; return $true }
+    if (& $open 'DetailsOverlay') { Show-DetailsOverlay -Visible $false; return $true }
+    foreach ($screenName in @('ScreenMyPc', 'ScreenGaps', 'ScreenScore', 'ScreenShare', 'ScreenAbout')) {
+        if (& $open $screenName) { Show-Screen -Name 'ScreenHome'; Invoke-MainScreenRefresh; return $true }
+    }
+    return $false
+}
+
+function Switch-ChangesPanelShowAll {
+    <# The link at the foot of the panel is "Show all N items" and then "Show fewer". #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('the panel link', 'switch')) { return }
+    $link = $script:View['BtnPanelShowAll']
+    if ([string]$link.Tag -eq 'all') { $link.Tag = 'fewer'; $link.Content = Get-SimRigString -Key 'Panel_ShowFewer' }
+    else { $link.Tag = 'all'; $link.Content = ((Get-SimRigString -Key 'Panel_ShowAll') -f @($script:Items).Count) }
+}
+
+function Initialize-MainScreen {
+    <# Words and clicks of the main screen. Runs once, after the window is built. A name that is not in the window is skipped. #>
+    [CmdletBinding()]
+    param()
+    if ($script:View.ContainsKey('BtnMore')) { $script:View['BtnMore'].Content = (Get-SimRigString -Key 'Main_More') }
+    Initialize-MainScreenWord
+    Show-DetailsOverlay -Visible $false
+}
+Initialize-MainScreen
+# One line for each button, so that the wiring test (A-WIRE-04) sees each of them. The tag of the button is the action.
+# The tag goes in a script variable first: a scriptblock made with GetNewClosure() cannot call the functions of this script.
+$script:View['BtnMain'].Add_Click({ $script:MainClickAction = [string]$this.Tag; Invoke-UiSafe -What 'Main button' -Action { Invoke-MainAction -Action $script:MainClickAction } })
+$script:View['BtnLink1'].Add_Click({ $script:MainClickAction = [string]$this.Tag; Invoke-UiSafe -What 'Main link' -Action { Invoke-MainAction -Action $script:MainClickAction } })
+$script:View['BtnLink2'].Add_Click({ $script:MainClickAction = [string]$this.Tag; Invoke-UiSafe -What 'Main link' -Action { Invoke-MainAction -Action $script:MainClickAction } })
+$script:View['BtnNoteDetails'].Add_Click({ $script:MainClickAction = [string]$this.Tag; Invoke-UiSafe -What 'Show details' -Action { Invoke-MainAction -Action $script:MainClickAction } })
+$script:View['BtnMore'].Add_Click({ Invoke-UiSafe -What 'More' -Action { Open-MoreMenu } })
+$script:View['BtnBarPill'].Add_Click({ Invoke-UiSafe -What 'Windows state' -Action { Open-ChangesPanel } })
+$script:View['BtnPanelClose'].Add_Click({ Invoke-UiSafe -What 'Close panel' -Action { Show-ChangesPanel -Panel $null -Visible $false } })
+$script:View['BtnPanelShowAll'].Add_Click({ $script:PanelShowAll = ([string]$this.Tag -eq 'all'); Invoke-UiSafe -What 'Show all items' -Action { Invoke-ChangesPanelOpen -Open $script:PanelShowAll; Switch-ChangesPanelShowAll } })
+$script:View['BtnDetailsAll'].Add_Click({ Invoke-UiSafe -What 'Show all checks' -Action { Switch-DetailsAll } })
+$script:View['BtnDetailsClose'].Add_Click({ Invoke-UiSafe -What 'Close details' -Action { Show-DetailsOverlay -Visible $false } })
+
+$window.Add_PreviewKeyDown({
+        param($source, $e)
+        [void]$source
+        if ($e.Key -eq [System.Windows.Input.Key]::Escape) { Invoke-UiSafe -What 'Escape' -Action { if (Invoke-EscapeKey) { $e.Handled = $true } } }
+    })
+
 $window.Add_Closing({
         param($source, $e)
         [void]$source
         if ($null -ne $script:S.WatchTimer -and $script:S.WatchTimer.IsEnabled) {
-            $answer = [System.Windows.MessageBox]::Show('Race watch is running and Windows is still quiet. Close anyway? The deadman task restores Windows at your next sign-in.', 'SimRig Console', 'YesNo', 'Warning')
+            $answer = [System.Windows.MessageBox]::Show((Get-SimRigString -Key 'Close_WatchText'), (Get-SimRigString -Key 'Close_Title'), 'YesNo', 'Warning')
             if ($answer -ne 'Yes') { $e.Cancel = $true; return }
         }
         Write-ConsoleLog 'console closed'
@@ -2098,18 +3262,11 @@ Invoke-UiSafe -What 'Startup' -Action {
         Show-ButtonSet -Mode Busy
         return
     }
-    $marker = Read-SimRigJson -Path $script:Paths.ActiveMarker
-    if ($null -ne $marker) {
-        # A session was quieted and never restored (crash, power cut, closed window).
-        $script:S.SessionDir = $marker.SessionDir
-        $script:S.Stamp = $marker.SessionId
-        Show-Heading -Title 'Unfinished session' -Subtitle ('Session {0} was quieted at {1} and never restored.' -f $marker.SessionId, $marker.QuietAt)
-        Show-Banner -Kind Warn -Title 'Windows is still quiet' -Text 'Restore puts every item back from the snapshot. Undo does the same. Nothing else can start until it is restored.'
-        foreach ($n in 1..3) { Show-StepState -Step $n -State Done -Text '' }
-        Show-StepState -Step 4 -State Current -Text 'needed'
-        Show-ButtonSet -Mode RestoredRed
-        return
-    }
+    # beta.2 item 15: the window says that it is reading the PC. The unfinished-session screen needs the quiet list of
+    # this PC, so it comes from Complete-MachineStart, after the reading.
+    $script:MainBusyKind = 'Reading'
+    Show-Heading -Title (Get-SimRigString -Key 'Startup_ReadingTitle') -Subtitle (Get-SimRigString -Key 'Startup_ReadingLine')
+    Show-ButtonSet -Mode Busy
 }
 
 # The window shows first; the preflight reads start once it is on screen.
@@ -2117,11 +3274,12 @@ $window.Add_ContentRendered({
         Invoke-UiSafe -What 'Startup' -Action {
             if ($script:StartupMark.Contains('WindowShown')) { return }
             $script:StartupMark['WindowShown'] = Get-Date
-            if ($dataErrors.Count -gt 0 -or $null -ne (Read-SimRigJson -Path $script:Paths.ActiveMarker)) {
+            if ($dataErrors.Count -gt 0) {
                 if ($StartupReport) { Complete-Startup }
                 return
             }
-            Invoke-PreflightRun
+            # beta.2 item 15: the window is on screen. Read the PC now, while it says so.
+            Start-MachineRead
         }
     })
 

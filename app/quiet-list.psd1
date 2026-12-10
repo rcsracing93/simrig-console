@@ -4,6 +4,14 @@
 # the lead, so an item can be limited to the machines it suits. Read the caveat
 # in meta/changes: the data is proven correct against Test-RuleApplies, but the
 # Quiet action does not filter on it yet.
+#
+# Protected = $true (2026-11-08): Windows refuses the change at quiet time for this item (Access is denied;
+# WaaSMedicSvc, the DoSvc delayed flag, and the UpdateOrchestrator, DeviceDirectoryClient, WaaSMedic,
+# WindowsAI and Application Experience tasks). The 25 items are the ones refused in the rig session
+# 2026-11-05_1807 (quiet-record.json, Status Refused). Windows may also change them by itself. At restore a
+# protected item passes when it reads back at the snapshot value OR at the Windows default of known-good.psd1;
+# at the default only, the row is "Protected by Windows - expected" (Info) and does not make the verdict red.
+# Restore still writes the snapshot value and nothing else.
 
 @{
     Schema = 'simrig.quiet-list/1'
@@ -14,7 +22,7 @@
             Kind = 'Service'; Name = 'WaaSMedicSvc'; Order = 1; Group = 'A'; Action = 'Disable'
             Reason   = 'Update Medic runs on a ~10 min cycle and repairs a tampered update stack - it must go first or it undoes every other update-stack change this session'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.1 (measured in reference trace); the v1 diagnostics quiet-set script WatchOnly list, promoted to a quiet item for v4'
-            RestoreTo = 'snapshot'; Fallback = @{ StartType = 'Manual' }
+            RestoreTo = 'snapshot'; Fallback = @{ StartType = 'Manual' }; Protected = $true
         }
 
         # --- Order 2: Defender real-time ---
@@ -99,7 +107,7 @@
             Order = 18; Group = 'A'; Action = 'Disable'
             Reason   = 'Application Experience task set (4 of 5)'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.1 Group A (5 Application Experience tasks)'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\Application Experience\'; Name = 'StartupAppTask'
@@ -121,14 +129,14 @@
             Kind = 'Service'; Name = 'DoSvc'; Order = 21; Group = 'B'; Action = 'Disable'
             Reason   = 'Delivery Optimization - peer update distribution, update-stack gap'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.2 Group B'
-            RestoreTo = 'snapshot'; Fallback = @{ StartType = 'AutomaticDelayed' }
+            RestoreTo = 'snapshot'; Fallback = @{ StartType = 'AutomaticDelayed' }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\WaaSMedic\'; Name = 'PerformRemediation'
             Order = 22; Group = 'B'; Action = 'Disable'
             Reason   = 'The one task under the WaaSMedic path; pairs with the WaaSMedicSvc service so the remediation task cannot run even if the service is later restarted by Windows'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.2 Group B ("...and WaaSMedic tasks"); task confirmed present, state Ready, in the 2026-09-19_0838 fixture'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
 
         # ===== Group B, rest of the four task folders (Opus review 2026-09-19) =====
@@ -162,42 +170,42 @@
             Order = 23; Group = 'B'; Action = 'Disable'
             Reason   = 'Update-stack task in a TODO 3.2 folder; can start an update scan or install mid-session'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.2 Group B (whole folder); present and Ready in known-good-2026-09-19_0857/tasks-state.csv'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\UpdateOrchestrator\'; Name = 'USO_UxBroker'
             Order = 23; Group = 'B'; Action = 'Disable'
             Reason   = 'Update-stack task in a TODO 3.2 folder; can start an update scan or install mid-session'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.2 Group B (whole folder); present and Ready in known-good-2026-09-19_0857/tasks-state.csv'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\UpdateOrchestrator\'; Name = 'UUS Failover Task'
             Order = 23; Group = 'B'; Action = 'Disable'
             Reason   = 'Update-stack task in a TODO 3.2 folder; can start an update scan or install mid-session'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.2 Group B (whole folder); present and Ready in known-good-2026-09-19_0857/tasks-state.csv'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\UpdateOrchestrator\'; Name = 'UIEOrchestrator'
             Order = 23; Group = 'B'; Action = 'Disable'
             Reason   = 'Update-stack task in a TODO 3.2 folder; can start an update scan or install mid-session'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.2 Group B (whole folder); present and Ready in known-good-2026-09-19_0857/tasks-state.csv'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\UpdateOrchestrator\'; Name = 'StartOobeAppsScanAfterUpdate'
             Order = 23; Group = 'B'; Action = 'Disable'
             Reason   = 'Update-stack task in a TODO 3.2 folder; can start an update scan or install mid-session'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.2 Group B (whole folder); present and Ready in known-good-2026-09-19_0857/tasks-state.csv'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\UpdateOrchestrator\'; Name = 'StartOobeAppsScan_LicenseAccepted'
             Order = 23; Group = 'B'; Action = 'Disable'
             Reason   = 'Update-stack task in a TODO 3.2 folder; can start an update scan or install mid-session'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.2 Group B (whole folder); present and Ready in known-good-2026-09-19_0857/tasks-state.csv'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         # ========================= Group C =================================
         # TODO 3.3 promoted to v4.0 (Rick 2026-09-19). Named one by one as well as
@@ -320,14 +328,14 @@
             Order = 35; Group = '3.6b'; Action = 'Disable'
             Reason   = 'Device-directory registration fired in the practice-session window'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.6b'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\DeviceDirectoryClient\'; Name = 'RegisterDevicePeriodic24'
             Order = 36; Group = '3.6b'; Action = 'Disable'
             Reason   = 'Device-directory periodic 24h registration fired in the practice-session window'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.6b'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         # NOTE: TODO 3.6b also names MicrosoftEdgeUpdateTaskMachineUA. It is not
         # repeated here as its own item - Get-QuietItemId would collide with the
@@ -338,7 +346,7 @@
             Order = 38; Group = '3.6b'; Action = 'Disable'
             Reason   = 'Update Orchestrator OOBE-expedite work fired in the practice-session window'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.6a/3.6b (measured on our rig 2026-09-19)'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\Diagnosis\'; Name = 'Scheduled'
@@ -377,7 +385,7 @@
             Order = 43; Group = '3.6c'; Action = 'Disable'
             Reason   = 'Fired mid-session in session 2 and ran usoclient.exe - a real update-stack task our v3.9 list did not cover'
             Evidence = 'our task log 2026-09-19 10:48:23 (tasksched-session2.csv); TODO-v4-launch-kit-2026-09-16.md 3.6c'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
 
         # ============================ v3.9 set ==============================
@@ -512,14 +520,14 @@
             Order = 72; Group = 'v3.9'; Action = 'Disable'
             Reason   = 'Periodic-scan task quieted by the v3.9 bat'
             Evidence = 'v3.9 pre_iracing_launch.bat line 99; task confirmed present, state Ready (pre-quiet), in the 2026-09-19_0838 fixture'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\UpdateOrchestrator\'; Name = 'Schedule Scan Static Task'
             Order = 73; Group = 'v3.9'; Action = 'Disable'
             Reason   = 'Periodic-scan task quieted by the v3.9 bat'
             Evidence = 'v3.9 pre_iracing_launch.bat line 99; task confirmed present, state Ready (pre-quiet), in the 2026-09-19_0838 fixture'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\PushToInstall\'; Name = 'LoginCheck'
@@ -594,7 +602,7 @@
             Verdict = 'Required'
             Reason   = 'Device-directory protection-state registration fired mid-session while driving, alongside RegisterUserDevice (already on the list from 3.6b) - the same folder, measured a second time on a different run'
             Evidence = 'session-log.md 2026-09-19 "Session 2 (10:39-11:07)": "Tasks that ran while driving (10:39-11:07), 7 total: ... DeviceDirectoryClient\RegisterDeviceProtectionStateChanged and RegisterUserDevice ..."; TODO-v4-launch-kit-2026-09-16.md 3.4 names DeviceDirectoryClient; task confirmed Ready in known-good-2026-09-19_0857/tasks-state.csv'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
 
         # ===== TODO 3.4 direct name matches (one task each, unmeasured) =====
@@ -614,7 +622,7 @@
             Verdict = 'None'
             Reason   = 'Windows AI Settings initial-configuration task; TODO 3.4 names "WindowsAI InitialConfiguration" - disambiguated against \WindowsAI\Recall\InitialConfiguration, which is already Disabled on this build and is a different feature (Recall) TODO 3.4 does not name'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.4 ("WindowsAI InitialConfiguration"); task confirmed present, state Ready, at \Microsoft\Windows\WindowsAI\Settings\ in the 2026-09-19_0838 and known-good-2026-09-19_0857 fixtures (the sibling \WindowsAI\Recall\InitialConfiguration is state Disabled in the same fixtures and is left out - already off, and not the task TODO 3.4 means)'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
 
         # ===== FeatureConfig folder, remaining enabled tasks (siblings of ReconcileFeatures
@@ -687,7 +695,7 @@
             Verdict = 'None'
             Reason   = 'Device-directory task in the same folder as items measured firing in both sessions; TODO 3.4 names DeviceDirectoryClient'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.4 ("DeviceDirectoryClient"); task confirmed present, state Ready, in the 2026-09-19_0838 and known-good-2026-09-19_0857 fixtures; not itself individually measured firing, so Verdict=None'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\DeviceDirectoryClient\'; Name = 'HandleWnsCommand'
@@ -696,7 +704,7 @@
             Verdict = 'None'
             Reason   = 'Device-directory task in the same folder as items measured firing in both sessions; TODO 3.4 names DeviceDirectoryClient'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.4 ("DeviceDirectoryClient"); task confirmed present, state Ready, in the 2026-09-19_0838 and known-good-2026-09-19_0857 fixtures; not itself individually measured firing, so Verdict=None'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\DeviceDirectoryClient\'; Name = 'LocateCommandUserSession'
@@ -705,7 +713,7 @@
             Verdict = 'None'
             Reason   = 'Device-directory task in the same folder as items measured firing in both sessions; TODO 3.4 names DeviceDirectoryClient'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.4 ("DeviceDirectoryClient"); task confirmed present, state Ready, in the 2026-09-19_0838 and known-good-2026-09-19_0857 fixtures; not itself individually measured firing, so Verdict=None'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\DeviceDirectoryClient\'; Name = 'RegisterDeviceAccountChange'
@@ -714,7 +722,7 @@
             Verdict = 'None'
             Reason   = 'Device-directory task in the same folder as items measured firing in both sessions; TODO 3.4 names DeviceDirectoryClient'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.4 ("DeviceDirectoryClient"); task confirmed present, state Ready, in the 2026-09-19_0838 and known-good-2026-09-19_0857 fixtures; not itself individually measured firing, so Verdict=None'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\DeviceDirectoryClient\'; Name = 'RegisterDeviceLocationRightsChange'
@@ -723,7 +731,7 @@
             Verdict = 'None'
             Reason   = 'Device-directory task in the same folder as items measured firing in both sessions; TODO 3.4 names DeviceDirectoryClient'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.4 ("DeviceDirectoryClient"); task confirmed present, state Ready, in the 2026-09-19_0838 and known-good-2026-09-19_0857 fixtures; not itself individually measured firing, so Verdict=None'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\DeviceDirectoryClient\'; Name = 'RegisterDevicePolicyChange'
@@ -732,7 +740,7 @@
             Verdict = 'None'
             Reason   = 'Device-directory task in the same folder as items measured firing in both sessions; TODO 3.4 names DeviceDirectoryClient'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.4 ("DeviceDirectoryClient"); task confirmed present, state Ready, in the 2026-09-19_0838 and known-good-2026-09-19_0857 fixtures; not itself individually measured firing, so Verdict=None'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
         @{
             Kind = 'Task'; Path = '\Microsoft\Windows\DeviceDirectoryClient\'; Name = 'RegisterDeviceWnsFallback'
@@ -741,7 +749,7 @@
             Verdict = 'None'
             Reason   = 'Device-directory task in the same folder as items measured firing in both sessions; TODO 3.4 names DeviceDirectoryClient'
             Evidence = 'TODO-v4-launch-kit-2026-09-16.md 3.4 ("DeviceDirectoryClient"); task confirmed present, state Ready, in the 2026-09-19_0838 and known-good-2026-09-19_0857 fixtures; not itself individually measured firing, so Verdict=None'
-            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }
+            RestoreTo = 'snapshot'; Fallback = @{ Enabled = $true }; Protected = $true
         }
 
         # NOTE on CEIP and OneSettings: TODO 3.4 also names CEIP and OneSettings. Both
